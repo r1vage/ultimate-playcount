@@ -112,6 +112,11 @@ public:
     void apply() override {
         for (auto& s : texts)
             if (has(s.id)) s.var.set(text(s.id));
+        // A blank key would give every track the same record.
+        if (has(IDC_KEY) && text(IDC_KEY).is_empty()) {
+            key.set(default_key);
+            uSetDlgItemText(*this, IDC_KEY, default_key);
+        }
         for (auto& s : checks)
             if (has(s.id)) s.var.set(checked(s.id));
         for (auto& s : numbers)

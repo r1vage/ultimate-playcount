@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -86,7 +87,6 @@ public:
     // Same without the dates, cheap enough for display fields evaluated per row.
     std::optional<lastfm_track> get_lastfm_summary(const std::string& key) const;
     void forget_lastfm(const std::vector<std::string>& keys);
-    size_t lastfm_track_count() const;
 
     // ListenBrainz offers no per-track number, so its listens are kept as they come (`album` = release name) and
     // tied to a track by MusicBrainz recording id or by exact artist and title (match_key). Apart from the local
@@ -109,6 +109,7 @@ public:
 private:
     void exec(const char* sql);
     void write_row(sqlite3_stmt* insert, const std::string& key, const record& rec);
+    void reload_history(const std::unordered_set<std::string>& keys); // plays, skips, Last.fm numbers of these keys
     void load_plays();
     void load_skips();
     void load_lastfm();

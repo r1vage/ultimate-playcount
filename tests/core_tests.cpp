@@ -371,7 +371,11 @@ static void test_listenbrainz() {
           r.items[0].at == 1760620000 && r.items[0].mbid == "map-1"); // ListenBrainz's own mapping wins
     CHECK(r.items[1].mbid == "add-2" && r.items[2].mbid.empty());
     r = upc::parse_listens(R"({"payload":{"count":0,"listens":[]}})");
-    CHECK(r.error.empty() && r.items.empty());
+    CHECK(r.error.empty() && r.items.empty() && r.raw_count == 0);
+    // A nameless listen is left out but still counts towards a full page.
+    r = upc::parse_listens(R"({"payload":{"listens":[{"listened_at":5,"track_metadata":{}},
+        {"listened_at":6,"track_metadata":{"artist_name":"A","track_name":"T"}}]}})");
+    CHECK(r.items.size() == 1 && r.raw_count == 2);
     r = upc::parse_listens(R"({"code":404,"error":"Cannot find user: nobody"})");
     CHECK(r.error == "Cannot find user: nobody" && r.error_code == 404 && !upc::is_temporary_listenbrainz_error(404));
     r = upc::parse_listens(R"({"code":429,"error":"Rate limit exceeded"})");
@@ -578,10 +582,10 @@ static void test_lastfm_store() {
         t.playcount = 6;
         t.times = {400};
         s.put_lastfm_track("a", t); // replaces what was there
-        CHECK(s.get_lastfm_track("a")->times == std::vector<int64_t>{400} && s.lastfm_track_count() == 1);
+        CHECK(s.get_lastfm_track("a")->times == std::vector<int64_t>{400} && !s.get_lastfm_track("b"));
         s.put_lastfm_track("b", t);
         s.put_many({{"a", plays(2)}}); // rewriting the record keeps the numbers
-        CHECK(s.get_lastfm_track("a") && s.lastfm_track_count() == 2);
+        CHECK(s.get_lastfm_track("a") && s.get_lastfm_track("b"));
     }
     {
         upc::store s;
@@ -600,7 +604,7 @@ static void test_lastfm_store() {
     {
         upc::store s;
         s.open(path);
-        CHECK(s.lastfm_track_count() == 0);
+        CHECK(!s.get_lastfm_track("a") && !s.get_lastfm_track("b") && !s.get_lastfm_track("c"));
     }
     for (auto ext : {"", "-wal", "-shm"}) std::filesystem::remove(path + ext, ec);
 }

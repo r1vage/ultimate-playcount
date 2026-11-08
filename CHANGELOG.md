@@ -3,6 +3,23 @@
 What changed in each version of Ultimate Playcount, in plain words. The list starts at version 0.14.0; everything
 the component can do is in the [README](README.md).
 
+## [0.14.1] - 2026-11-08
+
+### Fixed
+
+- Editing the tags of a track no longer re-reads the whole play history from disk, so large libraries do not
+  stall on every edit that changes a track's record key.
+- With "Show the Last.fm or ListenBrainz play count instead of the local one when it is higher" on, rating, loved
+  and added fields no longer do the extra lookups. Lists with many rows redraw faster.
+- "Download all ListenBrainz history" no longer stops early when a full page contains a listen without artist and
+  title.
+- Clearing the record key in the settings now restores the default key instead of giving every track the same
+  record.
+
+### Changed
+
+- The key lookups of the slow background Last.fm round run in parallel.
+
 ## [0.14.0] - 2026-10-25
 
 ### Added

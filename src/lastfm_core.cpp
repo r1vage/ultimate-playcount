@@ -1,24 +1,14 @@
 #include "lastfm_core.h"
 
 #include <algorithm>
-#include <cctype>
-#include <cstdio>
 
-#include "../third_party/sqlite/sqlite3.h"
+#include "sql_util.h"
 
 namespace upc {
 
 namespace {
 
 // SQLite already ships a JSON reader, so the replies are read with it instead of adding a JSON library.
-struct statement {
-    sqlite3_stmt* s = nullptr;
-    statement(sqlite3* db, const std::string& sql) {
-        if (sqlite3_prepare_v2(db, sql.c_str(), -1, &s, nullptr) != SQLITE_OK) s = nullptr;
-    }
-    ~statement() { sqlite3_finalize(s); }
-};
-
 struct memory_db {
     sqlite3* db = nullptr;
     memory_db() {
@@ -31,25 +21,6 @@ struct memory_db {
 };
 
 const char unreadable[] = "Last.fm sent a reply that can't be read";
-
-std::string text(sqlite3_stmt* s, int col) {
-    const auto* p = sqlite3_column_text(s, col);
-    return p ? reinterpret_cast<const char*>(p) : "";
-}
-
-std::string percent_encode(const std::string& in) {
-    std::string out;
-    for (unsigned char c : in) {
-        if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
-            out += static_cast<char>(c);
-        } else {
-            char buf[4];
-            sprintf_s(buf, "%%%02X", c);
-            out += buf;
-        }
-    }
-    return out;
-}
 
 // Last.fm's error reply: {"error":6,"message":"..."}. False if `json` isn't one.
 bool read_error(sqlite3* db, const std::string& json, int& code, std::string& message, bool& valid) {

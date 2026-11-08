@@ -759,7 +759,10 @@ public:
             return write(out, times_as_ms(times));
         }
         auto r = g_store.get_stats(key);
-        if (cfg::lastfm_feeds.get()) r = with_external(std::move(r), key, rec);
+        // Only the play count and the first / last played dates can change; rating, loved and added skip the lookups.
+        if (cfg::lastfm_feeds.get() &&
+            (f.what == value::playcount || f.which == date::first_played || f.which == date::last_played))
+            r = with_external(std::move(r), key, rec);
         if (f.what == value::playcount) return write_int(out, r ? r->playcount : 0); // 0, like foo_playcount
         if (!r) return false;
 

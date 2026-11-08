@@ -1,42 +1,8 @@
 #include "listenbrainz_core.h"
 
-#include <cctype>
-#include <cstdio>
-
-#include "../third_party/sqlite/sqlite3.h"
+#include "sql_util.h"
 
 namespace upc {
-
-namespace {
-
-struct statement {
-    sqlite3_stmt* s = nullptr;
-    statement(sqlite3* db, const std::string& sql) {
-        if (sqlite3_prepare_v2(db, sql.c_str(), -1, &s, nullptr) != SQLITE_OK) s = nullptr;
-    }
-    ~statement() { sqlite3_finalize(s); }
-};
-
-std::string text(sqlite3_stmt* s, int col) {
-    const auto* p = sqlite3_column_text(s, col);
-    return p ? reinterpret_cast<const char*>(p) : "";
-}
-
-std::string percent_encode(const std::string& in) {
-    std::string out;
-    for (unsigned char c : in) {
-        if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
-            out += static_cast<char>(c);
-        } else {
-            char buf[4];
-            sprintf_s(buf, "%%%02X", c);
-            out += buf;
-        }
-    }
-    return out;
-}
-
-} // namespace
 
 listens_page parse_listens(const std::string& json) {
     listens_page out;
@@ -75,6 +41,7 @@ listens_page parse_listens(const std::string& json) {
                 } else {
                     sqlite3_bind_text(rows.s, 1, json.c_str(), -1, SQLITE_TRANSIENT);
                     while (sqlite3_step(rows.s) == SQLITE_ROW) {
+                        ++out.raw_count;
                         lastfm_row r;
                         r.at = sqlite3_column_int64(rows.s, 4);
                         if (r.at <= 0) continue; // the track playing right now has no date

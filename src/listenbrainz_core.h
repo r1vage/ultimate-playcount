@@ -10,6 +10,7 @@ namespace upc {
 
 struct listens_page {
     std::vector<lastfm_row> items; // `album` holds the release name; `mbid` the recording id ListenBrainz mapped
+    size_t raw_count = 0;          // listens in the reply, before unusable ones were left out: compare with the page size
     int error_code = 0;            // HTTP-style code from the reply, 0 = none
     std::string error;             // empty = fine
 };

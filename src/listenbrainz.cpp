@@ -72,9 +72,10 @@ void run_listenbrainz_sync(bool everything) {
                     result->error = page.error;
                     return;
                 }
-                if (page.items.empty()) return;
+                if (!page.raw_count) return;
                 result->rows.insert(result->rows.end(), page.items.begin(), page.items.end());
-                if (page.items.size() < page_size) return; // the last page
+                if (page.items.empty()) return; // a page of nothing usable has no dates to continue from
+                if (page.raw_count < page_size) return; // the last page (unusable listens still fill a page)
                 int64_t oldest = page.items.front().at, newest = oldest;
                 for (const auto& r : page.items) {
                     oldest = (std::min)(oldest, r.at);

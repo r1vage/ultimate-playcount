@@ -422,9 +422,16 @@ metadb_handle_list make_round() {
     const auto now = unix_now();
     std::vector<std::pair<int64_t, metadb_handle_ptr>> stale;
     std::set<std::string> seen;
-    for (const auto& track : known_tracks()) {
-        std::string key;
-        if (is_ignored(track) || !key_of(track, key) || !seen.insert(key).second) continue;
+    // This runs on the main thread: the keys of a whole library are worked out in parallel.
+    const auto tracks = known_tracks();
+    std::vector<std::string> keys(tracks.get_count());
+    std::vector<char> has_key(tracks.get_count(), 0);
+    metadb_v2::get()->queryMultiParallel_(
+        tracks, [&](size_t i, const metadb_v2::rec_t& rec) { has_key[i] = key_of(tracks[i], rec, keys[i]); });
+    for (size_t i = 0; i < tracks.get_count(); ++i) {
+        const auto& track = tracks[i];
+        const std::string& key = keys[i];
+        if (!has_key[i] || is_ignored(track) || !seen.insert(key).second) continue;
         const auto have = g_store.get_lastfm_summary(key);
         const int64_t fetched = have ? have->fetched_at : -1;
         if (fetched < now - background_min_age) stale.emplace_back(fetched, track);

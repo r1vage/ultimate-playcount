@@ -262,9 +262,8 @@ void store::put_many(const std::vector<std::pair<std::string, record>>& recs, co
                 if (from == to || to.empty()) continue;
                 const bool moving = gone.count(from) > 0; // the old record goes away: its data moves; else it is copied
                 for (sqlite3_stmt* q : {move.s, move_lf.s, move_lf_plays.s, move_sk.s, copy.s, copy_sk.s}) {
+                    // a copy leaves the Last.fm numbers with the old record: they are move statements, skipped here
                     if ((q == copy.s || q == copy_sk.s) == moving) continue;
-                    // a copy leaves the Last.fm numbers with the old record
-                    if (!moving && (q == move_lf.s || q == move_lf_plays.s)) continue;
                     sqlite3_bind_text(q, 1, from.c_str(), -1, SQLITE_TRANSIENT);
                     sqlite3_bind_text(q, 2, to.c_str(), -1, SQLITE_TRANSIENT);
                     step(q);
@@ -304,9 +303,12 @@ void store::put_many(const std::vector<std::pair<std::string, record>>& recs, co
     for (auto& key : gone) m_records.erase(key);
     for (auto& [key, rec] : recs) m_records[key] = rec;
     if (!moves.empty()) {
-        load_plays(); // rare: a re-key or a merge
-        load_skips();
-        load_lastfm();
+        // A re-key, a merge or a tag edit: re-read the history of the keys involved, not the whole database.
+        std::unordered_set<std::string> touched(gone);
+        for (auto& [from, to] : moves) touched.insert({from, to});
+        for (auto& [key, at] : new_plays) touched.insert(key);
+        for (auto& [key, at] : new_skips) touched.insert(key);
+        reload_history(touched);
         return;
     }
     for (auto& key : gone) {
@@ -333,6 +335,45 @@ void store::add_if_missing(const std::string& key, const record& rec) {
                         "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)");
     write_row(ins.s, key, rec);
     m_records.emplace(key, rec);
+}
+
+void store::reload_history(const std::unordered_set<std::string>& keys) {
+    const char* by_key = "(SELECT id FROM records WHERE key = ?1)";
+    statement plays(m_db, (std::string("SELECT played_at FROM plays WHERE rec = ") + by_key + " ORDER BY played_at").c_str());
+    statement skips(m_db, (std::string("SELECT skipped_at FROM skips WHERE rec = ") + by_key + " ORDER BY skipped_at").c_str());
+    statement lf(m_db, (std::string("SELECT playcount, loved, fetched_at FROM lastfm_tracks WHERE rec = ") + by_key).c_str());
+    statement lf_plays(m_db, (std::string("SELECT played_at FROM lastfm_track_plays WHERE rec = ") + by_key +
+                              " ORDER BY played_at").c_str());
+    auto read_times = [&](sqlite3_stmt* q, const std::string& key, std::vector<int64_t>& out) {
+        sqlite3_bind_text(q, 1, key.c_str(), -1, SQLITE_TRANSIENT);
+        int rc;
+        while ((rc = sqlite3_step(q)) == SQLITE_ROW) out.push_back(sqlite3_column_int64(q, 0));
+        sqlite3_reset(q);
+        if (rc != SQLITE_DONE) throw std::runtime_error(std::string("SQLite read failed: ") + sqlite3_errmsg(m_db));
+    };
+    for (auto& key : keys) {
+        m_plays.erase(key);
+        m_skips.erase(key);
+        m_lastfm.erase(key);
+        std::vector<int64_t> times;
+        read_times(plays.s, key, times);
+        if (!times.empty()) m_plays[key] = std::move(times);
+        times.clear();
+        read_times(skips.s, key, times);
+        if (!times.empty()) m_skips[key] = std::move(times);
+        sqlite3_bind_text(lf.s, 1, key.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(lf.s) == SQLITE_ROW) {
+            lastfm_track t;
+            t.playcount = static_cast<uint32_t>(sqlite3_column_int64(lf.s, 0));
+            t.loved = sqlite3_column_int(lf.s, 1) != 0;
+            t.fetched_at = sqlite3_column_int64(lf.s, 2);
+            sqlite3_reset(lf.s);
+            read_times(lf_plays.s, key, t.times);
+            m_lastfm.emplace(key, std::move(t));
+        } else {
+            sqlite3_reset(lf.s);
+        }
+    }
 }
 
 void store::load_skips() {
@@ -587,11 +628,6 @@ int64_t store::listens_latest() const {
 size_t store::listens_total() const {
     std::lock_guard lock(m_lock);
     return m_listens_total;
-}
-
-size_t store::lastfm_track_count() const {
-    std::lock_guard lock(m_lock);
-    return m_lastfm.size();
 }
 
 std::vector<int64_t> store::play_times(const std::string& key) const {

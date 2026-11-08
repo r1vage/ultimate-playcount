@@ -14,6 +14,8 @@ titleformat_object::ptr compile(const char* pattern);
 int64_t unix_now();
 // Record key of a track from its own tags; false if foobar2000 has no info for it.
 bool key_of(const metadb_handle_ptr& track, std::string& out);
+// Same from an info record already read (safe to call from the threads of metadb_v2::queryMultiParallel_).
+bool key_of(const metadb_handle_ptr& track, const metadb_v2::rec_t& rec, std::string& out);
 std::string native_path(const metadb_handle_ptr& track);
 // Fills artist, title, album, path and subsong from the track.
 void set_label(upc::record& r, const metadb_handle_ptr& track);
