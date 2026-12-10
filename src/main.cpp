@@ -80,6 +80,24 @@ void set_label(upc::record& r, const metadb_handle_ptr& track) {
     r.subsong = track->get_subsong_index();
 }
 
+bool listen_keys(const metadb_v2::rec_t& rec, std::vector<std::string>& keys, std::string& mbid) {
+    if (!rec.info.is_valid()) return false;
+    const auto& info = rec.info->info();
+    const char* title = info.meta_get("title", 0);
+    if (!title) return false;
+    std::string all;
+    const size_t artists = info.meta_get_count_by_name("artist");
+    for (size_t i = 0; i < artists; ++i) {
+        const char* artist = info.meta_get("artist", i);
+        if (i == 0) keys.push_back(upc::match_key(artist, title));
+        all += (i ? ", " : "") + std::string(artist);
+    }
+    if (artists > 1) keys.push_back(upc::match_key(all, title));
+    const char* id = info.meta_get("musicbrainz_trackid", 0);
+    mbid = id ? id : "";
+    return true;
+}
+
 bool names_of(const metadb_handle_ptr& track, std::string& artist, std::string& title) {
     static const auto artist_script = compile("%artist%"), title_script = compile("%title%");
     pfc::string8 s;
@@ -353,6 +371,7 @@ private:
         if (by_user && cfg::count_skips.get() && m_counter.skipped()) log_skip();
         m_counter.stop();
         lastfm_track_ended(m_track);
+        listenbrainz_track_ended();
     }
 
     void log_skip() {
@@ -544,6 +563,7 @@ FB2K_SERVICE_FACTORY(library_hook);
 enum class value { playcount, rating, loved, date, ts, ago, ago2, now, now_ts, plays_in_days, played_times,
                    played_dates, skips_count, skips_last, skips_last_ts, lastfm_count, lastfm_first, lastfm_last, lastfm_times_js, lastfm_times,
                    lastfm_loved, lastfm_first_ts, lastfm_last_ts, lastfm_first_ago, lastfm_last_ago,
+                   listens_loved, listens_artist, listens_album,
                    listens_count, listens_first, listens_last, listens_times_js, listens_times };
 enum class date { none, added, first_played, last_played };
 
@@ -589,6 +609,9 @@ constexpr field_def all_fields[] = {
     {"listenbrainz_last_played", value::listens_last},
     {"listenbrainz_played_times_js", value::listens_times_js},
     {"listenbrainz_played_times", value::listens_times},
+    {"listenbrainz_loved", value::listens_loved},
+    {"listenbrainz_artist_playcount", value::listens_artist},
+    {"listenbrainz_album_playcount", value::listens_album},
     {"lastfm_playcount", value::lastfm_count},
     {"lastfm_loved", value::lastfm_loved},
     {"lastfm_loved", value::lastfm_loved, date::none, false, 0, true},
@@ -644,21 +667,26 @@ const field_list& fields() {
 // ListenBrainz listens of a track: those with its MusicBrainz recording id and those with exactly its artist
 // and title (the first artist, or all artists joined with ", ").
 std::vector<int64_t> listens_of(const metadb_v2::rec_t& rec) {
-    if (!rec.info.is_valid()) return {};
-    const auto& info = rec.info->info();
-    const char* title = info.meta_get("title", 0);
-    if (!title) return {};
     std::vector<std::string> keys;
-    std::string all;
+    std::string mbid;
+    if (!listen_keys(rec, keys, mbid)) return {};
+    return g_store.listen_times(keys, mbid);
+}
+
+// All stored listens of the track's artist (or of its album by that artist): the first artist, plus all joined.
+size_t listens_of_artist(const metadb_v2::rec_t& rec, bool album) {
+    if (!rec.info.is_valid()) return 0;
+    const auto& info = rec.info->info();
     const size_t artists = info.meta_get_count_by_name("artist");
-    for (size_t i = 0; i < artists; ++i) {
-        const char* artist = info.meta_get("artist", i);
-        if (i == 0) keys.push_back(upc::match_key(artist, title));
-        all += (i ? ", " : "") + std::string(artist);
-    }
-    if (artists > 1) keys.push_back(upc::match_key(all, title));
-    const char* mbid = info.meta_get("musicbrainz_trackid", 0);
-    return g_store.listen_times(keys, mbid ? mbid : "");
+    const char* release = info.meta_get("album", 0);
+    if (!artists || (album && !release)) return 0;
+    std::string all;
+    for (size_t i = 0; i < artists; ++i) all += (i ? ", " : "") + std::string(info.meta_get("artist", i));
+    auto count = [&](const std::string& artist) {
+        return album ? g_store.album_listens(artist, release) : g_store.artist_listens(artist);
+    };
+    const size_t first = count(info.meta_get("artist", 0));
+    return artists > 1 ? first + count(all) : first;
 }
 
 // With "Show the Last.fm or ListenBrainz play count instead of the local one when it is higher" (display only, the
@@ -710,6 +738,15 @@ public:
 
         std::string key;
         if (!key_of(handle, rec, key)) return false;
+        if (f.what == value::listens_loved) {
+            std::vector<std::string> keys;
+            std::string mbid;
+            return listen_keys(rec, keys, mbid) && g_store.is_loved(keys, mbid) && write_int(out, 1);
+        }
+        if (f.what == value::listens_artist || f.what == value::listens_album) {
+            if (!g_store.listens_total()) return false;
+            return write_int(out, static_cast<int64_t>(listens_of_artist(rec, f.what == value::listens_album)));
+        }
         if (f.what >= value::listens_count) { // ListenBrainz listens, counted here
             if (!g_store.listens_total()) return false;
             const auto times = listens_of(rec);
@@ -842,15 +879,22 @@ FB2K_SERVICE_FACTORY(menu_rating);
 class menu_love : public contextmenu_item_simple {
 public:
     GUID get_parent() override { return guid_menu_root; }
-    unsigned get_num_items() override { return 2; }
-    void get_item_name(unsigned i, pfc::string_base& out) override { out = i == 0 ? "Love" : "Unlove"; }
+    unsigned get_num_items() override { return 4; }
+    // 2 and 3 are for skins showing Last.fm: they keep the mark here and send nothing to ListenBrainz.
+    void get_item_name(unsigned i, pfc::string_base& out) override {
+        static const char* const names[] = {"Love", "Unlove", "Love (this computer only)",
+                                            "Unlove (this computer only)"};
+        out = names[i];
+    }
     GUID get_item_guid(unsigned i) override { return nth_guid(guid_love_items, i); }
     bool get_item_description(unsigned, pfc::string_base& out) override {
         out = "Marks or unmarks the selected tracks as loved.";
         return true;
     }
     void context_command(unsigned i, metadb_handle_list_cref tracks, const GUID&) override {
-        update_records(tracks, [i](upc::record& r, int64_t) { r.loved = i == 0; });
+        const bool love = i == 0 || i == 2;
+        update_records(tracks, [love](upc::record& r, int64_t) { r.loved = love; });
+        if (i < 2) listenbrainz_love(tracks, love);
     }
 };
 FB2K_SERVICE_FACTORY(menu_love);
@@ -914,6 +958,7 @@ private:
         size_t lastfm_tracks = 0, listens = 0;
         bool lastfm_loved = false;
         dates lastfm_dates, listen_dates;
+        bool listens_loved = false;
         for (const auto& track : tracks) {
             const auto rec = track->query_v2_();
             std::string key;
@@ -934,6 +979,9 @@ private:
                 lastfm_loved = lastfm_loved || t->loved;
                 if (!t->times.empty()) lastfm_dates.add(t->times.front(), t->times.back());
             }
+            std::vector<std::string> mkeys;
+            std::string mbid;
+            if (listen_keys(rec, mkeys, mbid) && g_store.is_loved(mkeys, mbid)) listens_loved = true;
             if (g_store.listens_total()) {
                 const auto times = listens_of(rec);
                 listens += times.size();
@@ -973,9 +1021,10 @@ private:
             row("First played", date(lastfm_dates.first));
             row("Last played", date(lastfm_dates.last));
         }
-        if (listens && (!wanted || wanted->is_group_wanted(group_listens))) {
+        if ((listens || (one && listens_loved)) && (!wanted || wanted->is_group_wanted(group_listens))) {
             auto row = section(group_listens);
-            row(one ? "Listens" : "Listens (total)", std::to_string(listens));
+            if (listens) row(one ? "Listens" : "Listens (total)", std::to_string(listens));
+            if (one && listens_loved) row("Loved", "Yes");
             row("First listened", date(listen_dates.first));
             row("Last listened", date(listen_dates.last));
         }
@@ -1204,27 +1253,42 @@ void import_enhanced_stats() {
                            "Last.fm.");
 }
 
-void import_lastfm_loved() {
-    const char* title = "Import loved tracks from Last.fm";
+void import_loved(bool listenbrainz) {
+    const std::string site = listenbrainz ? "ListenBrainz" : "Last.fm";
+    const std::string title = "Import loved tracks from " + site;
     std::vector<upc::lastfm_row> loved;
-    if (!download_lastfm_loved(loved)) return;
+    if (listenbrainz ? !download_listenbrainz_loved(loved) : !download_lastfm_loved(loved)) return;
     if (loved.empty()) {
-        popup_message::g_show("Last.fm has no loved tracks for this user.", title);
+        popup_message::g_show((site + " has no loved tracks for this user.").c_str(), title.c_str());
         return;
     }
-    std::set<std::string> keys;
-    for (const auto& r : loved) keys.insert(upc::match_key(r.artist, r.track));
+    std::set<std::string> keys, mbids;
+    for (const auto& r : loved) {
+        if (!r.artist.empty() && !r.track.empty()) keys.insert(upc::match_key(r.artist, r.track));
+        if (listenbrainz && !r.mbid.empty()) mbids.insert(r.mbid);
+    }
     import_plan plan(upc::merge);
     size_t matched = 0;
     for (const auto& track : known_tracks()) {
-        std::string artist, title;
-        if (!names_of(track, artist, title) || !keys.count(upc::match_key(artist, title))) continue;
+        bool hit = false;
+        if (listenbrainz) {
+            std::vector<std::string> mkeys;
+            std::string mbid;
+            if (listen_keys(track->query_v2_(), mkeys, mbid)) {
+                hit = mbids.count(mbid) > 0;
+                for (const auto& k : mkeys) hit = hit || keys.count(k) > 0;
+            }
+        } else {
+            std::string artist, name;
+            hit = names_of(track, artist, name) && keys.count(upc::match_key(artist, name)) > 0;
+        }
+        if (!hit) continue;
         ++matched;
         upc::record r;
         r.loved = true; // merge only ever adds the mark, it never removes one
         plan.add(track, r);
     }
-    plan.confirm_and_apply("Last.fm loved tracks", PFC_string_formatter() << "Last.fm has " << loved.size()
+    plan.confirm_and_apply((site + " loved tracks").c_str(), PFC_string_formatter() << site.c_str() << " has " << loved.size()
                                                                           << " loved tracks; " << matched
                                                                           << " library and playlist tracks match them.",
                         "Only the loved mark is set; nothing else changes and no mark is removed.");
@@ -1236,7 +1300,7 @@ mainmenu_group_popup_factory g_mainmenu_group(guid_mainmenu_group, mainmenu_grou
 
 class mainmenu_import : public mainmenu_commands {
 public:
-    t_uint32 get_command_count() override { return 9; }
+    t_uint32 get_command_count() override { return 10; }
     GUID get_command(t_uint32 i) override {
         static constexpr GUID ids[] = {
             {0xc1d3152e, 0xbd2b, 0x4898, {0xa6, 0xd5, 0x46, 0xb2, 0xe6, 0x1a, 0x3e, 0xcc}},
@@ -1248,6 +1312,7 @@ public:
             {0x5b8470dd, 0xcb58, 0x4323, {0xa8, 0x08, 0xaf, 0x24, 0x13, 0x5d, 0x42, 0x04}},
             {0x7e30c9a1, 0x4b85, 0x4d12, {0xb6, 0x4f, 0x28, 0xa0, 0x1d, 0xe7, 0x93, 0x5c}},
             {0x19fa5d62, 0xc047, 0x4e38, {0x85, 0xb1, 0x6a, 0xd4, 0x03, 0xf2, 0x8e, 0x77}},
+            {0x4ac7e083, 0x61d9, 0x4b2a, {0x9f, 0x15, 0xc8, 0x3b, 0x70, 0xa4, 0x12, 0xde}},
         };
         return ids[i];
     }
@@ -1260,6 +1325,7 @@ public:
               : i == 5 ? "Import loved tracks from Last.fm..."
               : i == 7 ? "Sync ListenBrainz history..."
               : i == 8 ? "Download all ListenBrainz history..."
+              : i == 9 ? "Import loved tracks from ListenBrainz..."
                        : "Clean database...";
     }
     bool get_description(t_uint32 i, pfc::string_base& out) override {
@@ -1271,6 +1337,7 @@ public:
               : i == 5 ? "Marks the tracks you loved on Last.fm as loved here. Nothing is unmarked."
               : i == 7 ? "Adds the listens ListenBrainz has recorded since the last sync."
               : i == 8 ? "Reads your whole ListenBrainz history again; listens already here are skipped."
+              : i == 9 ? "Marks the tracks you loved on ListenBrainz as loved here. Nothing is unmarked."
                        : "Lists records whose track is gone or whose tags changed, to merge or remove them.";
         return true;
     }
@@ -1285,7 +1352,8 @@ public:
         else if (i == 2) import_enhanced_stats();
         else if (i == 3) lastfm_update_all();
         else if (i == 4) lastfm_stop_updates();
-        else if (i == 5) import_lastfm_loved();
+        else if (i == 5) import_loved(false);
+        else if (i == 9) import_loved(true);
         else if (i == 7 || i == 8) run_listenbrainz_sync(i == 8);
         else run_cleanup();
     }

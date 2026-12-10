@@ -21,6 +21,10 @@ extern cfg_bool legacy_names;     // restart
 extern cfg_bool lfm_names;        // restart: also answer to Last.fm Playcount Sync field names (lfm_...)
 extern cfg_bool enhanced_names;   // restart: also answer to Enhanced Playback Statistics field names
 extern cfg_string listenbrainz_user;
+extern cfg_string listenbrainz_token; // only needed to send Love / Unlove
+extern cfg_bool listenbrainz_auto;    // fetch new listens and loved tracks by itself
+extern cfg_int listenbrainz_checked;  // unix time the listen totals were last compared
+extern cfg_int listenbrainz_gap;      // listens a full download could not bring in (upc::listens_missing)
 extern cfg_string lastfm_user;
 extern cfg_string lastfm_key;
 extern cfg_int lastfm_summary_every;  // tracks looked up between two summary lines in the console

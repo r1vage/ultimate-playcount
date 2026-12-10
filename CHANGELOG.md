@@ -3,6 +3,24 @@
 What changed in each version of Ultimate Playcount, in plain words. The list starts at version 0.14.0; everything
 the component can do is in the [README](README.md).
 
+## [0.15.0] - 2026-12-10
+
+### Added
+
+- ListenBrainz now keeps itself up to date: new listens and your loved tracks are fetched at startup, shortly after a
+  track ends and every 10 minutes. Once a day the listen totals are compared, and the history is read again when
+  listens are missing, for example ones your phone sent late.
+- **Love** and **Unlove** are sent to ListenBrainz when you enter your user token on the ListenBrainz page. Done
+  without a connection, they show at once and are sent later. **Love (this computer only)** and **Unlove (this
+  computer only)** send nothing.
+- New fields `%upc_listenbrainz_loved%`, `%upc_listenbrainz_artist_playcount%` and
+  `%upc_listenbrainz_album_playcount%`.
+- **Import loved tracks from ListenBrainz...** in the Library menu.
+
+### Changed
+
+- Listens of the same recording sent under different names now count together.
+
 ## [0.14.1] - 2026-11-08
 
 ### Fixed

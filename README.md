@@ -27,7 +27,8 @@ numbers from Last.fm and ListenBrainz too.
 - **Last.fm numbers** for every track: play count, loved mark and play dates, straight from Last.fm. They are asked
   for when a track starts and ends and slowly in the background, with one short summary line in the console.
   You can import your loved tracks from Last.fm.
-- **ListenBrainz** listens, downloaded and counted per track.
+- **ListenBrainz** listens and loved tracks, fetched by itself and counted per track, artist and album. Love and
+  Unlove can be sent to ListenBrainz.
 - **Show the higher count** (optional): the play count field can show the Last.fm or ListenBrainz count when it is
   higher than the local one, without changing your records.
 - **Imports** from Playcount 2003, foo_playcount and Enhanced Playback Statistics, each with a preview and a backup.
@@ -69,6 +70,8 @@ Playcount 2003 work as they are.
 | `%upc_lastfm_first_played%`, `%upc_lastfm_last_played%` | First and last play according to Last.fm |
 | `%upc_lastfm_played_times_js%`, `%upc_lastfm_played_times%` | Last.fm's plays of the track (milliseconds or dates) |
 | `%upc_listenbrainz_playcount%`, `_first_played`, `_last_played`, `_played_times_js`, `_played_times` | The same, from ListenBrainz |
+| `%upc_listenbrainz_loved%` | 1 when you loved the track on ListenBrainz |
+| `%upc_listenbrainz_artist_playcount%`, `%upc_listenbrainz_album_playcount%` | All your listens of the artist, and of this album by them |
 
 ### Fields from other components
 
@@ -186,8 +189,9 @@ More:
 
 ## ListenBrainz
 
-Preferences › Tools › Ultimate Playcount › **ListenBrainz**: your user name. Only public listens can be read, so
-no token is needed.
+Preferences › Tools › Ultimate Playcount › **ListenBrainz**: your user name. Reading listens and loved tracks needs
+nothing else. To send **Love** and **Unlove** too, add your user token from listenbrainz.org/settings (kept in
+foobar2000's settings).
 
 ListenBrainz cannot be asked about a single track. It only offers your whole list of listens (and a list of your top
 1000 tracks). So Ultimate Playcount downloads the listens and counts them per track itself. A listen belongs to a
@@ -195,16 +199,31 @@ track when:
 
 - its MusicBrainz recording id is the same as the one in your track's `MUSICBRAINZ_TRACKID` tag (ListenBrainz
   attaches that id to the listen itself), or
+- it has the same recording id as a listen with your track's artist and title: the same recording sent under another
+  name counts too (so a wrong match made by ListenBrainz is counted as well), or
 - its artist and title are exactly the same. Upper and lower case and extra spaces do not matter. For a track with
   several artists, the first artist and all artists joined with ", " are tried.
 
 Nothing else is guessed.
 
-- **Library › Ultimate Playcount › Sync ListenBrainz history...** downloads the listens since the last sync
-  (everything the first time), shows how many are new, and adds them only after you say yes. A backup is made
-  first. **Download all ListenBrainz history...** reads the whole history again.
-- ListenBrainz listens are kept apart from your local plays and from Last.fm. Syncing is manual.
-- Nothing is sent to ListenBrainz except the request for your public listens.
+ListenBrainz pages show MusicBrainz's name for a recording, which can differ from yours ("(feat. ...)" or the
+original artist of a cover is often left out). Your listens keep the name they were sent with.
+
+- New listens and your loved tracks are fetched by themselves: at startup, half a minute after a track ends and
+  every 10 minutes (the checkbox turns this off). The first time, this downloads your whole history.
+- Once a day your listen total on ListenBrainz is compared with what is stored here. When more are missing than
+  before, the whole history is read again, so listens sent late are picked up.
+- **Library › Ultimate Playcount › Sync ListenBrainz history...** does the same by hand, shows how many are new, and
+  adds them only after you say yes, with a backup first. **Download all ListenBrainz history...** reads the whole
+  history again by hand.
+- The loved tracks are stored here, so they show without a connection. A Love or Unlove made offline shows at once,
+  is kept (also over a restart) and sent when ListenBrainz can be reached again.
+- **Love (this computer only)** and **Unlove (this computer only)** change the mark here and send nothing.
+- **Import loved tracks from ListenBrainz...** sets the loved mark here for them. Nothing is unmarked.
+- ListenBrainz listens are kept apart from your local plays and from Last.fm. Listens you delete on ListenBrainz
+  stay here.
+- Sent to ListenBrainz: the requests for your public listens and loved tracks and, with a token, Love / Unlove (a
+  track without a `MUSICBRAINZ_TRACKID` tag is first looked up by artist and title). Listens are not submitted.
 
 ## Clean database
 

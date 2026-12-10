@@ -1,7 +1,14 @@
 #include "stdafx.h"
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <set>
+#include <thread>
 #include <tuple>
 
 #include "config.h"
@@ -42,7 +49,304 @@ upc::listens_page fetch_page(const std::string& user, int64_t max_ts, int64_t mi
     return result;
 }
 
+// The whole history (since == 0) or the listens since `since`. Returns the error text, empty = fine.
+std::string fetch_listens(const std::string& user, int64_t since, std::vector<upc::lastfm_row>& rows,
+                          abort_callback& abort, const std::function<void()>& progress = {}) {
+    int64_t max_ts = 0, min_ts = since ? since - 1 : 0;
+    for (;;) {
+        abort.check();
+        if (progress) progress();
+        const auto page = fetch_page(user, max_ts, min_ts, abort);
+        if (!page.error.empty()) return page.error;
+        if (!page.raw_count) return {};
+        rows.insert(rows.end(), page.items.begin(), page.items.end());
+        if (page.items.empty()) return {}; // a page of nothing usable has no dates to continue from
+        if (page.raw_count < page_size) return {}; // the last page (unusable listens still fill a page)
+        int64_t oldest = page.items.front().at, newest = oldest;
+        for (const auto& r : page.items) {
+            oldest = (std::min)(oldest, r.at);
+            newest = (std::max)(newest, r.at);
+        }
+        if (!upc::next_page(since != 0, oldest, newest, max_ts, min_ts)) return {};
+        abort.sleep(0.5);
+    }
+}
+
+std::string fetch_loved(const std::string& user, std::vector<upc::lastfm_row>& rows, abort_callback& abort) {
+    size_t offset = 0;
+    for (;;) {
+        abort.check();
+        const auto page = upc::parse_feedback(http_get(upc::feedback_url(user, page_size, offset), abort));
+        if (!page.error.empty()) return page.error;
+        rows.insert(rows.end(), page.items.begin(), page.items.end());
+        offset += page.raw_count;
+        if (!page.raw_count || offset >= page.total) return {};
+        abort.sleep(0.5);
+    }
+}
+
+// Redraws the tracks the new listens can belong to (same artist or recording id). Main thread.
+void refresh_listened(const std::vector<upc::lastfm_row>& added) {
+    const auto tracks = known_tracks();
+    if (added.size() > 500) {
+        metadb_io::get()->dispatch_refresh(tracks);
+        return;
+    }
+    std::set<std::string> artists, mbids;
+    for (const auto& r : added) {
+        artists.insert(upc::match_key(r.artist.substr(0, r.artist.find(',')), ""));
+        artists.insert(upc::match_key(r.artist, ""));
+        if (!r.mbid.empty()) mbids.insert(r.mbid);
+    }
+    std::vector<char> hit(tracks.get_count(), 0);
+    metadb_v2::get()->queryMultiParallel_(tracks, [&](size_t i, const metadb_v2::rec_t& rec) {
+        if (!rec.info.is_valid()) return;
+        const auto& info = rec.info->info();
+        const char* artist = info.meta_get("artist", 0);
+        const char* mbid = info.meta_get("musicbrainz_trackid", 0);
+        hit[i] = (artist && artists.count(upc::match_key(artist, ""))) || (mbid && mbids.count(mbid));
+    });
+    metadb_handle_list changed;
+    for (size_t i = 0; i < tracks.get_count(); ++i)
+        if (hit[i]) changed.add_item(tracks[i]);
+    if (changed.get_count()) metadb_io::get()->dispatch_refresh(changed);
+}
+
+// Sends the waiting Love / Unlove. Throws when ListenBrainz can't be reached; what is left stays queued.
+void send_loves(const std::string& token, abort_callback& abort) {
+    size_t sent = 0;
+    std::string error;
+    for (auto p : g_store.pending_loves()) {
+        abort.check();
+        if (p.mbid.empty()) {
+            const std::string found = http_get(upc::lookup_url(p.artist, p.title), abort, token);
+            p.mbid = upc::parse_lookup(found);
+            if (p.mbid.empty()) {
+                // An error reply is tried again later; a plain "nothing found" never will be.
+                if (found.empty() || found[0] != '{' || found.find("\"error\"") != std::string::npos) {
+                    error = found.substr(0, 200);
+                    break;
+                }
+                error = "ListenBrainz doesn't know " + p.artist + " - " + p.title;
+                if (g_store.finish_love(p)) g_store.mark_loved(upc::match_key(p.artist, p.title), "", false);
+                continue;
+            }
+        }
+        const std::string reply = http_post_json("https://api.listenbrainz.org/1/feedback/recording-feedback",
+                                                 upc::feedback_body(p.mbid, p.love), token, abort);
+        // success is {"status":"ok"}; anything else explains itself
+        if (reply.find("\"ok\"") == std::string::npos) {
+            error = reply.substr(0, 200);
+            continue;
+        }
+        if (g_store.finish_love(p)) g_store.mark_loved(upc::match_key(p.artist, p.title), p.mbid, p.love);
+        ++sent;
+        abort.sleep(0.3);
+    }
+    if (sent || !error.empty())
+        FB2K_console_formatter() << log_prefix << "ListenBrainz: sent " << sent << " Love / Unlove"
+                                 << (error.empty() ? "" : ": ") << error.c_str();
+}
+
+// One background thread, one job at a time: the automatic sync and sending Love / Unlove.
+class worker {
+public:
+    ~worker() { stop(); }
+
+    void add(std::function<void(abort_callback&)> job) {
+        std::lock_guard lock(m_mutex);
+        if (m_stop) return;
+        m_jobs.push_back(std::move(job));
+        if (!m_thread.joinable()) m_thread = std::thread([this] { run(); });
+        m_cv.notify_all();
+    }
+
+    void stop() {
+        {
+            std::lock_guard lock(m_mutex);
+            m_stop = true;
+            m_abort.set();
+            m_cv.notify_all();
+        }
+        if (m_thread.joinable()) m_thread.join();
+    }
+
+private:
+    void run() {
+        for (;;) {
+            std::function<void(abort_callback&)> job;
+            {
+                std::unique_lock lock(m_mutex);
+                m_cv.wait(lock, [&] { return m_stop || !m_jobs.empty(); });
+                if (m_stop) return;
+                job = std::move(m_jobs.front());
+                m_jobs.pop_front();
+            }
+            try {
+                job(m_abort);
+            } catch (const exception_aborted&) {
+                return;
+            } catch (const std::exception& e) {
+                FB2K_console_formatter() << log_prefix << "ListenBrainz: " << e.what();
+            }
+        }
+    }
+
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    std::deque<std::function<void(abort_callback&)>> m_jobs;
+    bool m_stop = false;
+    abort_callback_impl m_abort;
+    std::thread m_thread;
+};
+
+// Built on first use: abort_callback_impl can't be made while the DLL is loading.
+worker& the_worker() {
+    static worker w;
+    return w;
+}
+
+constexpr int64_t auto_every = 600; // seconds between two automatic syncs
+constexpr int64_t after_track = 30; // the scrobbler needs a moment to send the listen
+// Listens sent late (offline players) are older than the newest one stored. Within a day the overlap gets them;
+// later ones show up as a difference in the totals, compared once a day, and the whole history is read again.
+constexpr int64_t overlap = 86400;
+constexpr int64_t compare_every = 86400;
+int64_t g_due = 0;      // main thread: unix time of the next sync
+int64_t g_loved_at = 0; // main thread: when the loved tracks were last fetched (not after every track)
+std::atomic<bool> g_syncing{false};
+fb2k::objRef g_timer;
+
+void auto_tick() {
+    const std::string user = cfg::listenbrainz_user.get().c_str();
+    if (user.empty() || !g_store.is_open() || g_syncing) return;
+    const int64_t now = unix_now();
+    if (now < g_due) return;
+    g_due = now + auto_every;
+    const std::string token = cfg::listenbrainz_token.get().c_str();
+    if (!cfg::listenbrainz_auto.get()) {
+        // Fetching is off, but a Love made offline still has to arrive.
+        if (!token.empty() && !g_store.pending_loves().empty())
+            the_worker().add([token](abort_callback& abort) { send_loves(token, abort); });
+        return;
+    }
+    const bool loved_too = now - g_loved_at >= auto_every;
+    if (loved_too) g_loved_at = now;
+    const int64_t latest = g_store.listens_latest();
+    const int64_t since = latest ? (std::max<int64_t>)(latest - overlap, 1) : 0;
+    // Set before trying, so a failure is not retried every few minutes.
+    const bool compare = now - cfg::listenbrainz_checked.get() >= compare_every;
+    if (compare) cfg::listenbrainz_checked = now;
+    const int64_t gap = cfg::listenbrainz_gap.get();
+    g_syncing = true;
+    the_worker().add([user, token, since, loved_too, compare, gap](abort_callback& abort) {
+        struct done {
+            ~done() { g_syncing = false; }
+        } reset;
+        if (!token.empty()) send_loves(token, abort);
+        std::vector<upc::lastfm_row> rows, loved;
+        auto added = std::make_shared<std::vector<upc::lastfm_row>>();
+        std::string error = fetch_listens(user, since, rows, abort);
+        if (error.empty() && !rows.empty()) g_store.add_listens(rows, added.get());
+        if (error.empty() && compare) {
+            const int64_t remote = upc::parse_listen_count(http_get(upc::listen_count_url(user), abort));
+            const auto local = [] { return static_cast<int64_t>(g_store.listens_total()); };
+            int64_t known = gap;
+            // since == 0: everything was just read, so the difference is what can't be brought in.
+            if (remote >= 0 && since && upc::listens_missing(remote, local(), known)) {
+                FB2K_console_formatter() << log_prefix << "ListenBrainz has " << remote << " listens, " << local()
+                                         << " are here: reading the whole history again";
+                rows.clear();
+                error = fetch_listens(user, 0, rows, abort);
+                if (error.empty()) g_store.add_listens(rows, added.get());
+            }
+            if (remote >= 0 && error.empty()) {
+                const int64_t left = (std::max<int64_t>)(remote - local(), 0);
+                fb2k::inMainThread([left] { cfg::listenbrainz_gap = left; });
+            }
+        }
+        bool loved_changed = false;
+        if (error.empty() && loved_too) {
+            error = fetch_loved(user, loved, abort);
+            if (error.empty()) loved_changed = g_store.set_loved(loved);
+        }
+        if (!error.empty()) FB2K_console_formatter() << log_prefix << "ListenBrainz: " << error.c_str();
+        if (!added->empty() && cfg::debug.get())
+            FB2K_console_formatter() << log_prefix << "ListenBrainz: " << added->size() << " new listens";
+        if (added->empty() && !loved_changed) return;
+        fb2k::inMainThread([added, loved_changed] {
+            if (loved_changed) metadb_io::get()->dispatch_refresh(known_tracks());
+            else refresh_listened(*added);
+        });
+    });
+}
+
+class auto_sync : public initquit {
+public:
+    void on_init() override { g_timer = fb2k::registerTimer(5.0, auto_tick); }
+    void on_quit() override {
+        g_timer.release();
+        the_worker().stop();
+    }
+};
+FB2K_SERVICE_FACTORY(auto_sync);
+
 } // namespace
+
+void listenbrainz_track_ended() { g_due = unix_now() + after_track; }
+
+void listenbrainz_love(metadb_handle_list_cref tracks, bool love) {
+    if (std::string(cfg::listenbrainz_user.get().c_str()).empty() || !g_store.is_open()) return;
+    // Queued first, so the mark shows at once and is not lost when offline.
+    for (const auto& track : tracks) {
+        upc::pending_love p;
+        std::vector<std::string> keys;
+        if (!names_of(track, p.artist, p.title) || !listen_keys(track->query_v2_(), keys, p.mbid)) continue;
+        if (!upc::is_mbid(p.mbid)) p.mbid = g_store.listen_mbid(keys);
+        if (!upc::is_mbid(p.mbid)) p.mbid.clear();
+        p.love = love;
+        g_store.queue_love(p);
+    }
+    metadb_io::get()->dispatch_refresh(tracks);
+    const std::string token = cfg::listenbrainz_token.get().c_str();
+    if (token.empty()) {
+        FB2K_console_formatter() << log_prefix << "ListenBrainz: enter your user token to send Love / Unlove";
+        return;
+    }
+    the_worker().add([token](abort_callback& abort) { send_loves(token, abort); });
+}
+
+bool download_listenbrainz_loved(std::vector<upc::lastfm_row>& out) {
+    const char* title = "Import loved tracks from ListenBrainz";
+    const std::string user = cfg::listenbrainz_user.get().c_str();
+    if (user.empty()) {
+        popup_message::g_show("Enter your ListenBrainz user name first: Preferences > Tools > Ultimate Playcount > "
+                              "ListenBrainz.",
+                              title);
+        return false;
+    }
+    auto result = std::make_shared<fetched>();
+    auto task = threaded_process_callback_lambda::create([=](threaded_process_status&, abort_callback& abort) {
+        try {
+            result->error = fetch_loved(user, result->rows, abort);
+        } catch (const exception_aborted&) {
+            throw;
+        } catch (const std::exception& e) {
+            result->error = e.what();
+        }
+    });
+    if (!threaded_process::g_run_modal(task, threaded_process::flag_show_abort, core_api::get_main_window(), title))
+        return false;
+    if (!result->error.empty()) {
+        popup_message::g_show(PFC_string_formatter() << "ListenBrainz: " << result->error.c_str()
+                                                     << "\n\nNothing was changed.",
+                              title);
+        return false;
+    }
+    g_store.set_loved(result->rows);
+    out = std::move(result->rows);
+    return true;
+}
 
 void run_listenbrainz_sync(bool everything) {
     const char* title = everything ? "Download all ListenBrainz history" : "Sync ListenBrainz history";
@@ -63,27 +367,9 @@ void run_listenbrainz_sync(bool everything) {
     auto result = std::make_shared<fetched>();
     auto task = threaded_process_callback_lambda::create([=](threaded_process_status& status, abort_callback& abort) {
         try {
-            int64_t max_ts = 0, min_ts = since ? since - 1 : 0;
-            for (;;) {
-                abort.check();
+            result->error = fetch_listens(user, since, result->rows, abort, [&] {
                 status.set_item(PFC_string_formatter() << result->rows.size() << " listens so far");
-                const auto page = fetch_page(user, max_ts, min_ts, abort);
-                if (!page.error.empty()) {
-                    result->error = page.error;
-                    return;
-                }
-                if (!page.raw_count) return;
-                result->rows.insert(result->rows.end(), page.items.begin(), page.items.end());
-                if (page.items.empty()) return; // a page of nothing usable has no dates to continue from
-                if (page.raw_count < page_size) return; // the last page (unusable listens still fill a page)
-                int64_t oldest = page.items.front().at, newest = oldest;
-                for (const auto& r : page.items) {
-                    oldest = (std::min)(oldest, r.at);
-                    newest = (std::max)(newest, r.at);
-                }
-                if (!upc::next_page(since != 0, oldest, newest, max_ts, min_ts)) return;
-                abort.sleep(0.5);
-            }
+            });
         } catch (const exception_aborted&) {
             throw;
         } catch (const std::exception& e) {

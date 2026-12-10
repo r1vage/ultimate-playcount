@@ -18,6 +18,15 @@ struct listens_page {
 // Reads a GET /1/user/<name>/listens reply.
 listens_page parse_listens(const std::string& json);
 
+// GET /1/user/<name>/listen-count: how many listens ListenBrainz holds. -1 when the reply can't be read.
+std::string listen_count_url(const std::string& user);
+int64_t parse_listen_count(const std::string& json);
+
+// Whether listens are missing here: ListenBrainz holds `remote`, `local` are stored. `known_gap` is the difference a
+// full download could not close (the same listen twice, unusable ones); only a bigger one means something is missing.
+// It follows the difference down.
+bool listens_missing(int64_t remote, int64_t local, int64_t& known_gap);
+
 // `max_ts`: only listens before it (0 = newest first from the top). `min_ts`: only listens after it. Not both.
 std::string listens_url(const std::string& user, int count, int64_t max_ts, int64_t min_ts);
 
@@ -26,6 +35,24 @@ std::string listens_url(const std::string& user, int count, int64_t max_ts, int6
 // out, and a second can hold several listens, so pages overlap by one second (repeats are dropped when saving).
 // False when the cursor can't move: no further page.
 bool next_page(bool forward, int64_t oldest, int64_t newest, int64_t& max_ts, int64_t& min_ts);
+
+// One page of GET /1/feedback/user/<name>/get-feedback?score=1&metadata=true: the loved tracks.
+struct feedback_page {
+    std::vector<lastfm_row> items; // artist, track (empty when ListenBrainz doesn't know them), mbid
+    size_t raw_count = 0;
+    size_t total = 0;              // loved tracks in all
+    int error_code = 0;
+    std::string error;             // empty = fine
+};
+feedback_page parse_feedback(const std::string& json);
+std::string feedback_url(const std::string& user, int count, size_t offset);
+
+// Finding the recording id of a track without one (needs the user token).
+std::string lookup_url(const std::string& artist, const std::string& title);
+std::string parse_lookup(const std::string& json); // the recording id, empty = not found
+// Body of POST /1/feedback/recording-feedback. `mbid` must be a plain recording id (see is_mbid).
+std::string feedback_body(const std::string& mbid, bool love);
+bool is_mbid(const std::string& s);
 
 // Busy or temporary: rate limit and server errors.
 bool is_temporary_listenbrainz_error(int error_code);

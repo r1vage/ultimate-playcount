@@ -73,14 +73,18 @@ BEGIN
     LTEXT           "On: the standard play count shows the Last.fm or ListenBrainz count when higher than the local one, and first / last played the earliest / latest of all. Only fields change, never your records. Off: local plays only. lastfm_ fields always show Last.fm.",IDC_STATIC,23,169,304,44
 END
 
-IDD_PREFS_LISTENBRAINZ DIALOGEX 0, 0, 340, 80
+IDD_PREFS_LISTENBRAINZ DIALOGEX 0, 0, 340, 136
 STYLE DS_SETFONT | WS_CHILD
 FONT 8, "MS Shell Dlg", 400, 0, 0x1
 BEGIN
-    GROUPBOX        "ListenBrainz history (Library > Ultimate Playcount > Sync ListenBrainz history)",IDC_STATIC,7,7,326,66
+    GROUPBOX        "ListenBrainz listens and loved tracks",IDC_STATIC,7,7,326,122
     LTEXT           "User name:",IDC_STATIC,13,21,50,8
     EDITTEXT        IDC_LB_USER,66,19,120,13,ES_AUTOHSCROLL
-    LTEXT           "Only public listens can be read, no token is needed. ListenBrainz has no per-track number to ask for, so the history is downloaded and counted per track here.",IDC_STATIC,13,38,314,30
+    LTEXT           "User token:",IDC_STATIC,13,38,50,8
+    EDITTEXT        IDC_LB_TOKEN,66,36,200,13,ES_AUTOHSCROLL | ES_PASSWORD
+    LTEXT           "Only needed to send Love / Unlove (listenbrainz.org/settings). Kept in foobar2000's settings. Reading needs the user name only.",IDC_STATIC,13,55,314,18
+    CONTROL         "Fetch new listens and loved tracks by itself (after each track and every 10 minutes)",IDC_LB_AUTO,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,13,79,314,10
+    LTEXT           "ListenBrainz has no per-track number to ask for, so the whole history is downloaded once and counted per track here. Library > Ultimate Playcount has the manual commands.",IDC_STATIC,13,95,314,28
 END
 
 IDD_PREFS_MAINTENANCE DIALOGEX 0, 0, 340, 106

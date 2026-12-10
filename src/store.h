@@ -34,6 +34,12 @@ struct lastfm_row {
 // For comparing names: ASCII upper case folded, spaces collapsed. Nothing cleverer.
 std::string match_key(const std::string& artist, const std::string& title);
 
+// A Love / Unlove that ListenBrainz has not confirmed yet.
+struct pending_love {
+    std::string artist, title, mbid; // mbid empty: looked up when it is sent
+    bool love = true;
+};
+
 // What Last.fm itself reports for one track of the user.
 struct lastfm_track {
     uint32_t playcount = 0;
@@ -91,11 +97,28 @@ public:
     // ListenBrainz offers no per-track number, so its listens are kept as they come (`album` = release name) and
     // tied to a track by MusicBrainz recording id or by exact artist and title (match_key). Apart from the local
     // plays and from Last.fm. Returns how many of `rows` were new (same name key and time = already there).
-    size_t add_listens(const std::vector<lastfm_row>& rows);
+    size_t add_listens(const std::vector<lastfm_row>& rows, std::vector<lastfm_row>* added = nullptr);
     size_t count_new_listens(const std::vector<lastfm_row>& rows) const;
     // Unix times of the listens that belong to a track: those under any of its match keys and those carrying its
-    // recording id. Oldest first, a listen found twice is counted once.
+    // recording id or one given to a listen under those keys. Oldest first, a listen found twice is counted once.
     std::vector<int64_t> listen_times(const std::vector<std::string>& mkeys, const std::string& mbid = {}) const;
+    // All stored listens of an artist, or of one of their releases (case and extra spaces ignored).
+    size_t artist_listens(const std::string& artist) const;
+    size_t album_listens(const std::string& artist, const std::string& release) const;
+    // The tracks loved on ListenBrainz (`mbid` and/or artist and title). set_loved replaces them all and says whether
+    // anything changed; mark_loved changes one.
+    bool set_loved(const std::vector<lastfm_row>& rows);
+    void mark_loved(const std::string& mkey, const std::string& mbid, bool loved);
+    bool is_loved(const std::vector<std::string>& mkeys, const std::string& mbid = {}) const;
+    // Love / Unlove waiting to be sent, one per artist and title (the last one wins). queue_love shows it at once,
+    // and set_loved keeps showing it until finish_love says it arrived. finish_love is false when the track has been
+    // switched the other way meanwhile.
+    // The recording id ListenBrainz gave the listens stored under these match keys (a loved one first), or empty.
+    // A track without an id tag is loved and unloved through it, whatever name MusicBrainz gives the recording.
+    std::string listen_mbid(const std::vector<std::string>& mkeys) const;
+    void queue_love(const pending_love& love);
+    bool finish_love(const pending_love& love);
+    std::vector<pending_love> pending_loves() const;
     int64_t listens_latest() const; // 0 = nothing stored
     size_t listens_total() const;
     std::vector<std::pair<std::string, record>> all() const;
@@ -114,6 +137,8 @@ private:
     void load_skips();
     void load_lastfm();
     void load_listens();
+    void load_loved();
+    void count_listen(const std::string& artist, const std::string& release); // into the artist and album totals
 
     mutable std::mutex m_lock;
     sqlite3* m_db = nullptr;
@@ -123,6 +148,9 @@ private:
     std::unordered_map<std::string, lastfm_track> m_lastfm; // by record key
     std::unordered_map<std::string, std::vector<int64_t>> m_listens;      // ListenBrainz, by match key, each sorted
     std::unordered_map<std::string, std::vector<int64_t>> m_listens_mbid; // by recording id, each sorted
+    std::unordered_map<std::string, std::unordered_set<std::string>> m_listen_ids; // match key -> recording ids
+    std::unordered_map<std::string, size_t> m_artist_listens, m_album_listens; // by folded artist [+ release]
+    std::unordered_set<std::string> m_loved, m_loved_mbid;                      // ListenBrainz: match keys, ids
     size_t m_listens_total = 0;
     int64_t m_listens_latest = 0;
 };

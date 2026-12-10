@@ -60,6 +60,117 @@ listens_page parse_listens(const std::string& json) {
     return out;
 }
 
+feedback_page parse_feedback(const std::string& json) {
+    feedback_page out;
+    const char unreadable[] = "ListenBrainz sent a reply that can't be read";
+    sqlite3* db = nullptr;
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK) {
+        sqlite3_close(db);
+        out.error = unreadable;
+        return out;
+    }
+    {
+        statement head(db, "SELECT json_valid(?1), json_extract(?1,'$.error'), json_extract(?1,'$.code'),"
+                           "json_type(?1,'$.feedback'), json_extract(?1,'$.total_count')");
+        if (head.s) sqlite3_bind_text(head.s, 1, json.c_str(), -1, SQLITE_TRANSIENT);
+        if (!head.s || sqlite3_step(head.s) != SQLITE_ROW || !sqlite3_column_int(head.s, 0)) {
+            out.error = unreadable;
+        } else if (sqlite3_column_type(head.s, 1) != SQLITE_NULL) {
+            out.error = text(head.s, 1);
+            out.error_code = sqlite3_column_int(head.s, 2);
+            if (out.error.empty()) out.error = "ListenBrainz error " + std::to_string(out.error_code);
+        } else if (text(head.s, 3) != "array") {
+            out.error = unreadable;
+        } else {
+            out.total = static_cast<size_t>(sqlite3_column_int64(head.s, 4));
+            statement rows(db, "SELECT json_extract(value,'$.track_metadata.artist_name'),"
+                               "json_extract(value,'$.track_metadata.track_name'),"
+                               "COALESCE(json_extract(value,'$.recording_mbid'),"
+                               "json_extract(value,'$.track_metadata.mbid_mapping.recording_mbid'),'') "
+                               "FROM json_each(?1,'$.feedback')");
+            if (!rows.s) {
+                out.error = unreadable;
+            } else {
+                sqlite3_bind_text(rows.s, 1, json.c_str(), -1, SQLITE_TRANSIENT);
+                while (sqlite3_step(rows.s) == SQLITE_ROW) {
+                    ++out.raw_count;
+                    lastfm_row r;
+                    r.artist = text(rows.s, 0);
+                    r.track = text(rows.s, 1);
+                    r.mbid = text(rows.s, 2);
+                    if (r.mbid.empty() && (r.artist.empty() || r.track.empty())) continue;
+                    out.items.push_back(std::move(r));
+                }
+            }
+        }
+    }
+    sqlite3_close(db);
+    return out;
+}
+
+std::string feedback_url(const std::string& user, int count, size_t offset) {
+    return "https://api.listenbrainz.org/1/feedback/user/" + percent_encode(user) +
+           "/get-feedback?score=1&metadata=true&count=" + std::to_string(count) + "&offset=" + std::to_string(offset);
+}
+
+std::string lookup_url(const std::string& artist, const std::string& title) {
+    return "https://api.listenbrainz.org/1/metadata/lookup/?artist_name=" + percent_encode(artist) +
+           "&recording_name=" + percent_encode(title);
+}
+
+std::string parse_lookup(const std::string& json) {
+    std::string out;
+    sqlite3* db = nullptr;
+    if (sqlite3_open(":memory:", &db) == SQLITE_OK) {
+        statement q(db, "SELECT CASE WHEN json_valid(?1) THEN json_extract(?1,'$.recording_mbid') END");
+        if (q.s) {
+            sqlite3_bind_text(q.s, 1, json.c_str(), -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(q.s) == SQLITE_ROW) out = text(q.s, 0);
+        }
+    }
+    sqlite3_close(db);
+    return is_mbid(out) ? out : std::string();
+}
+
+bool is_mbid(const std::string& s) {
+    if (s.size() != 36) return false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const bool dash = i == 8 || i == 13 || i == 18 || i == 23;
+        if (dash ? s[i] != '-' : !isxdigit(static_cast<unsigned char>(s[i]))) return false;
+    }
+    return true;
+}
+
+std::string feedback_body(const std::string& mbid, bool love) {
+    return "{\"recording_mbid\":\"" + mbid + "\",\"score\":" + (love ? "1" : "0") + "}";
+}
+
+std::string listen_count_url(const std::string& user) {
+    return "https://api.listenbrainz.org/1/user/" + percent_encode(user) + "/listen-count";
+}
+
+int64_t parse_listen_count(const std::string& json) {
+    sqlite3* db = nullptr;
+    int64_t count = -1;
+    if (sqlite3_open(":memory:", &db) == SQLITE_OK) {
+        statement q(db, "SELECT json_extract(?1,'$.payload.count') WHERE json_valid(?1)");
+        if (q.s) {
+            sqlite3_bind_text(q.s, 1, json.c_str(), -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(q.s) == SQLITE_ROW && sqlite3_column_type(q.s, 0) == SQLITE_INTEGER)
+                count = sqlite3_column_int64(q.s, 0);
+        }
+    }
+    sqlite3_close(db);
+    return count;
+}
+
+bool listens_missing(int64_t remote, int64_t local, int64_t& known_gap) {
+    const int64_t gap = remote > local ? remote - local : 0;
+    if (gap > known_gap) return true;
+    known_gap = gap;
+    return false;
+}
+
 std::string listens_url(const std::string& user, int count, int64_t max_ts, int64_t min_ts) {
     std::string url = "https://api.listenbrainz.org/1/user/" + percent_encode(user) + "/listens?count=" +
                       std::to_string(count);

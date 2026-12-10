@@ -413,7 +413,7 @@ static void test_listenbrainz() {
         CHECK(s.count_new_listens(rows) == 4 && s.add_listens(rows) == 4);
         CHECK(s.add_listens(rows) == 0 && s.count_new_listens(rows) == 0); // again changes nothing
         const auto muse = upc::match_key("Muse", "Hysteria");
-        CHECK((s.listen_times({muse}) == std::vector<int64_t>{200, 300}));
+        CHECK((s.listen_times({muse}) == std::vector<int64_t>{100, 200, 300})); // one listen under another name
         CHECK((s.listen_times({muse}, "map-1") == std::vector<int64_t>{100, 200, 300})); // name and id, once each
         CHECK((s.listen_times({}, "map-1") == std::vector<int64_t>{100, 300}));
         CHECK(s.listens_total() == 4 && s.listens_latest() == 300);
@@ -425,6 +425,72 @@ static void test_listenbrainz() {
         CHECK(s.add_listens({{"Muse", "Hysteria", "", "", 400}}) == 1 && s.listens_latest() == 400);
     }
     for (auto ext : {"", "-wal", "-shm"}) std::filesystem::remove(path + ext, ec);
+}
+
+static void test_listenbrainz_loved() {
+    const auto f = upc::parse_feedback(R"({"count":3,"total_count":3,"feedback":[
+        {"recording_mbid":"id-1","score":1,"track_metadata":{"artist_name":"Muse","track_name":"Hysteria"}},
+        {"recording_mbid":null,"recording_msid":"x","score":1,"track_metadata":{"artist_name":"A","track_name":"T"}},
+        {"recording_mbid":"id-3","score":1,"track_metadata":null}]})");
+    CHECK(f.error.empty() && f.total == 3 && f.raw_count == 3 && f.items.size() == 3);
+    CHECK(f.items[2].mbid == "id-3" && f.items[2].artist.empty());
+    CHECK(upc::parse_feedback(R"({"code":404,"error":"Cannot find user: x"})").error_code == 404);
+    CHECK(!upc::parse_feedback("<html>").error.empty());
+
+    CHECK(upc::parse_listen_count(R"({"payload":{"count":42}})") == 42);
+    CHECK(upc::parse_listen_count(R"({"error":"x"})") == -1 && upc::parse_listen_count("<html>") == -1);
+    int64_t gap = 5;
+    CHECK(!upc::listens_missing(105, 100, gap) && gap == 5);
+    CHECK(upc::listens_missing(108, 100, gap) && gap == 5);
+    CHECK(!upc::listens_missing(102, 100, gap) && gap == 2);
+    CHECK(!upc::listens_missing(99, 100, gap) && gap == 0);
+    const std::string id = "40313583-d07e-4ed3-a2db-1a6d3f63906e";
+    CHECK(upc::is_mbid(id) && !upc::is_mbid("\"},x") && !upc::is_mbid(""));
+    CHECK(upc::parse_lookup("{\"recording_mbid\":\"" + id + "\"}") == id && upc::parse_lookup("{}").empty());
+    CHECK(upc::feedback_body(id, false) == "{\"recording_mbid\":\"" + id + "\",\"score\":0}");
+
+    const auto path = (std::filesystem::temp_directory_path() / "upc_loved.db").string();
+    std::filesystem::remove(path);
+    const auto muse = upc::match_key("Muse", "Hysteria");
+    {
+        upc::store s;
+        s.open(path);
+        CHECK(s.set_loved(f.items) && !s.set_loved(f.items)); // the same again changes nothing
+        CHECK(s.is_loved({muse}) && s.is_loved({}, "id-3") && !s.is_loved({upc::match_key("", "")}));
+        s.mark_loved(muse, "id-1", false);
+        CHECK(!s.is_loved({muse}, "id-1"));
+        s.mark_loved(muse, "id-9", true);
+
+        // Offline: shown at once, kept over what ListenBrainz still says, and the last switch wins.
+        const upc::pending_love off{"Muse", "Hysteria", "", false}, on{"A", "New", "", true};
+        s.queue_love(off);
+        s.queue_love(on);
+        s.set_loved(f.items);
+        CHECK(!s.is_loved({muse}) && s.is_loved({upc::match_key("A", "New")}) && s.pending_loves().size() == 2);
+        s.queue_love({"Muse", "Hysteria", "", true});
+        CHECK(!s.finish_love(off) && s.is_loved({muse}));
+        CHECK(s.finish_love(on) && s.finish_love({"Muse", "Hysteria", "", true}) && s.pending_loves().empty());
+        s.mark_loved(muse, "id-9", true);
+        std::vector<upc::lastfm_row> added;
+        CHECK(s.add_listens({{"Muse", "Hysteria", "Absolution", "", 1}, {"muse", "Uprising", "", "", 2}}, &added) == 2);
+        CHECK(added.size() == 2 && s.artist_listens("MUSE") == 2 && s.album_listens("Muse", "absolution") == 1);
+
+        // Scrobbled with a suffix, loved under MusicBrainz's plain name: the listen's id ties them.
+        const auto cover = upc::match_key("Cover Band", "Old Song (The Originals)");
+        s.add_listens({{"Cover Band", "Old Song (The Originals)", "", "id-c", 3}});
+        CHECK(!s.is_loved({cover}) && s.listen_mbid({cover}) == "id-c");
+        s.mark_loved(upc::match_key("Cover Band", "Old Song"), "id-c", true);
+        CHECK(s.is_loved({cover}));
+        // The same recording heard under its plain name counts for the suffixed one too.
+        s.add_listens({{"Cover Band", "Old Song", "", "id-c", 4}});
+        CHECK((s.listen_times({cover}) == std::vector<int64_t>{3, 4}));
+    }
+    {
+        upc::store s;
+        s.open(path);
+        CHECK(s.is_loved({muse}) && s.is_loved({}, "id-9") && s.artist_listens("Muse") == 2);
+    }
+    std::filesystem::remove(path);
 }
 
 static void put_u32(std::string& b, uint32_t v) {
@@ -891,6 +957,7 @@ int main() {
     test_lastfm_parse();
     test_lastfm_store();
     test_listenbrainz();
+    test_listenbrainz_loved();
     try {
         test_read_playcount2003();
         test_store();

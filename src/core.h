@@ -37,9 +37,18 @@ void lastfm_track_ended(const metadb_handle_ptr& track);    // playback: look it
 void lastfm_update_all();    // every track without recent numbers, after asking
 void lastfm_stop_updates();  // drop the tracks still waiting
 // The body of a GET request (also for 4xx replies, which carry the service's explanation). Throws on failure.
-std::string http_get(const std::string& url, abort_callback& abort);
+std::string http_get(const std::string& url, abort_callback& abort, const std::string& token = {});
+std::string http_post_json(const std::string& url, const std::string& json, const std::string& token,
+                           abort_callback& abort);
 // listenbrainz.cpp: Library > Ultimate Playcount > Sync ListenBrainz history.
 void run_listenbrainz_sync(bool everything);
+// The automatic sync: shortly after a track ends, and every few minutes. Love / Unlove is sent when a token is set.
+void listenbrainz_track_ended();
+void listenbrainz_love(metadb_handle_list_cref tracks, bool love);
+// The user's loved tracks, with a progress dialog. False if aborted or failed (the user was told).
+bool download_listenbrainz_loved(std::vector<upc::lastfm_row>& out);
+// The track's ListenBrainz match keys and MusicBrainz recording id; false without a title. main.cpp.
+bool listen_keys(const metadb_v2::rec_t& rec, std::vector<std::string>& mkeys, std::string& mbid);
 // The user's loved tracks, with a progress dialog. False if aborted or failed (the user was told).
 bool download_lastfm_loved(std::vector<upc::lastfm_row>& out);
 

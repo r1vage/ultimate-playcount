@@ -22,9 +22,16 @@ namespace {
 
 using clock_type = std::chrono::steady_clock;
 
-std::string download(const std::string& url, abort_callback& abort) {
-    auto request = http_client::get()->create_request("GET");
+std::string download(const std::string& url, abort_callback& abort, const std::string& token = {},
+                     const std::string* post_json = nullptr) {
+    auto request = http_client::get()->create_request(post_json ? "POST" : "GET");
     request->add_header("User-Agent", "foo_ultimate_playcount/" UPC_VERSION_STRING);
+    if (!token.empty()) request->add_header("Authorization", ("Token " + token).c_str());
+    if (post_json) {
+        http_request_post_v2::ptr post;
+        post ^= request;
+        post->set_post_data(post_json->data(), post_json->size(), "application/json");
+    }
     // run_ex: Last.fm explains its errors in the body of a 4xx reply.
     file::ptr reply = request->run_ex(url.c_str(), abort);
     std::string body;
@@ -319,7 +326,13 @@ bool queue_track(const metadb_handle_ptr& track, bool front, std::chrono::second
 
 } // namespace
 
-std::string http_get(const std::string& url, abort_callback& abort) { return download(url, abort); }
+std::string http_get(const std::string& url, abort_callback& abort, const std::string& token) {
+    return download(url, abort, token);
+}
+std::string http_post_json(const std::string& url, const std::string& json, const std::string& token,
+                           abort_callback& abort) {
+    return download(url, abort, token, &json);
+}
 
 void lastfm_update(metadb_handle_list_cref tracks) {
     std::string user, key;
