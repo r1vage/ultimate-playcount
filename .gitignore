@@ -1,7 +1,17 @@
 build/
+build-mac/
+build-sdk/
 dist/
 *.user
 .vs/
+*.lib
+*.pdb
+*.fb2k-component
+SDK-*/
+SDK-*
+sdk/
+sdk
+*.xcodeproj/
 
 # Build outputs inside the vendored SDK
 sdk/**/Debug/

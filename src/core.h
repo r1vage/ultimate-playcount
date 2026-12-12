@@ -8,6 +8,29 @@ namespace upc_fb {
 
 inline constexpr char log_prefix[] = "[Ultimate Playcount] ";
 
+#ifndef _WIN32
+// mac/dialogs.mm. foobar2000 for Mac doesn't implement popup_message_v3::show_query_modal() or
+// threaded_process::run_modal() (both throw pfc::exception_not_implemented), so macOS uses its own.
+bool confirm_native(const char* message, const char* title);
+bool run_task_modal(service_ptr_t<threaded_process_callback> task, unsigned flags, const char* title);
+#endif
+
+// Yes / No question; true for Yes. Main thread only. (uMessageBox is Windows-only.)
+inline bool confirm(const char* message, const char* title) {
+#ifdef _WIN32
+    return uMessageBox(core_api::get_main_window(), message, title, MB_YESNO | MB_ICONQUESTION) == IDYES;
+#else
+    return confirm_native(message, title);
+#endif
+}
+
+#ifdef _WIN32
+// Runs `task` on a worker thread behind a progress window; false if the user aborted. Main thread only.
+inline bool run_task_modal(service_ptr_t<threaded_process_callback> task, unsigned flags, const char* title) {
+    return threaded_process::g_run_modal(task, flags, core_api::get_main_window(), title);
+}
+#endif
+
 extern upc::store g_store;
 
 titleformat_object::ptr compile(const char* pattern);
@@ -55,5 +78,17 @@ bool download_lastfm_loved(std::vector<upc::lastfm_row>& out);
 // cleanup.cpp: the Clean database dialog, and the optional automatic removal run after the library loads.
 void run_cleanup();
 void run_auto_clean();
+
+// One row of the Clean database dialog.
+struct cleanup_candidate {
+    std::string key;
+    upc::record rec;
+    std::string target; // current key of the same file (tags changed); empty = no track at all
+    bool on_disk = false;
+    bool keep = false;
+};
+inline bool has_value(const upc::record& r) { return r.playcount || r.rating || r.loved; }
+// Shows the rows with a tick box each (`keep`) and asks. False if cancelled. Windows: cleanup.cpp, macOS: mac/cleanup_dialog.mm.
+bool show_cleanup_dialog(std::vector<cleanup_candidate>& items, const std::string& summary);
 
 } // namespace upc_fb

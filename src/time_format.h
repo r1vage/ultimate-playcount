@@ -9,7 +9,11 @@ namespace upc {
 inline std::tm local_tm(int64_t ts) {
     std::tm tm{};
     const std::time_t t = static_cast<std::time_t>(ts);
+#ifdef _WIN32
     localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
     return tm;
 }
 

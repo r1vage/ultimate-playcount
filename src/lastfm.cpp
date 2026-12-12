@@ -400,14 +400,13 @@ void lastfm_update_all() {
     }
     // A request every quarter second; a track with plays needs a second one for the dates.
     const size_t minutes = todo.get_count() * 3 / 4 / 60 + 1;
-    if (uMessageBox(core_api::get_main_window(),
-                    PFC_string_formatter() << todo.get_count() << " tracks have no Last.fm numbers yet (or only old "
-                                           << "ones). Last.fm will be asked about each of them in the background, "
-                                           << "which takes up to about " << minutes << " minutes. You can keep "
-                                           << "using foobar2000; a summary is printed to the console after every "
-                                           << cfg::lastfm_summary_every.get() << " tracks. Stop any time with Library > Ultimate Playcount > Stop "
-                                           << "Last.fm updates.\n\nStart?",
-                    title, MB_YESNO | MB_ICONQUESTION) != IDYES)
+    if (!confirm(PFC_string_formatter() << todo.get_count() << " tracks have no Last.fm numbers yet (or only old "
+                                        << "ones). Last.fm will be asked about each of them in the background, "
+                                        << "which takes up to about " << minutes << " minutes. You can keep "
+                                        << "using foobar2000; a summary is printed to the console after every "
+                                        << cfg::lastfm_summary_every.get() << " tracks. Stop any time with Library > Ultimate Playcount > Stop "
+                                        << "Last.fm updates.\n\nStart?",
+                 title))
         return;
     for (const auto& track : todo) queue_track(track, false, std::chrono::seconds(0), user, key, "update all");
 }
@@ -537,7 +536,7 @@ bool download_lastfm_loved(std::vector<upc::lastfm_row>& out) {
     });
     const unsigned flags = threaded_process::flag_show_abort | threaded_process::flag_show_progress |
                            threaded_process::flag_show_item;
-    if (!threaded_process::g_run_modal(task, flags, core_api::get_main_window(), title)) return false; // aborted
+    if (!run_task_modal(task, flags, title)) return false; // aborted
     if (!result->error.empty()) {
         popup_message::g_show(PFC_string_formatter() << "Last.fm: " << result->error.c_str() << "\n\nNothing was changed.",
                               title);

@@ -335,7 +335,7 @@ bool download_listenbrainz_loved(std::vector<upc::lastfm_row>& out) {
             result->error = e.what();
         }
     });
-    if (!threaded_process::g_run_modal(task, threaded_process::flag_show_abort, core_api::get_main_window(), title))
+    if (!run_task_modal(task, threaded_process::flag_show_abort, title))
         return false;
     if (!result->error.empty()) {
         popup_message::g_show(PFC_string_formatter() << "ListenBrainz: " << result->error.c_str()
@@ -377,7 +377,7 @@ void run_listenbrainz_sync(bool everything) {
         }
     });
     const unsigned flags = threaded_process::flag_show_abort | threaded_process::flag_show_item;
-    if (!threaded_process::g_run_modal(task, flags, core_api::get_main_window(), title)) return; // aborted
+    if (!run_task_modal(task, flags, title)) return; // aborted
     if (!result->error.empty()) {
         popup_message::g_show(PFC_string_formatter() << "ListenBrainz: " << result->error.c_str()
                                                      << "\n\nNothing was changed.",
@@ -407,7 +407,7 @@ void run_listenbrainz_sync(bool everything) {
            "same or its artist and title are exactly the same (case and extra spaces ignored). They are kept apart "
            "from the plays counted here; the listenbrainz_ fields show them. A backup of your Ultimate Playcount "
            "database is made first. Add them now?";
-    if (uMessageBox(core_api::get_main_window(), msg, title, MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    if (!confirm(msg, title)) return;
 
     pfc::string8 backup;
     size_t added = 0;
