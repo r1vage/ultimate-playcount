@@ -2,29 +2,29 @@
 
 #include <algorithm>
 
+#ifdef _WIN32
 #include <shlwapi.h>
 #pragma comment(lib, "shlwapi.lib")
 
 #include <helpers/DarkMode.h>
 #include <helpers/atl-misc.h>
+#endif
 
 #include "config.h"
 #include "core.h"
 #include "maintenance.h"
+#ifdef _WIN32
 #include "resource.h"
+#endif
 #include "time_format.h"
 
 namespace upc_fb {
 
 namespace {
 
-struct candidate {
-    std::string key;
-    upc::record rec;
-    std::string target; // current key of the same file (tags changed); empty = no track at all
-    bool on_disk = false;
-    bool keep = false;
-};
+using candidate = cleanup_candidate;
+
+#ifdef _WIN32
 
 std::wstring wide(const std::string& s) { return std::wstring(pfc::stringcvt::string_wide_from_utf8(s.c_str())); }
 
@@ -39,7 +39,26 @@ bool file_gone(const upc::record& r) {
     return GetFileAttributesW(root) != INVALID_FILE_ATTRIBUTES;
 }
 
-bool has_value(const upc::record& r) { return r.playcount || r.rating || r.loved; }
+#else
+
+bool file_exists(const std::string& path) {
+    std::error_code ec;
+    return std::filesystem::exists(std::filesystem::path(path), ec);
+}
+
+// The file is gone, and not just because its volume is offline: other volumes are mounted under /Volumes,
+// so a missing /Volumes/<name> means that drive or share isn't connected.
+bool file_gone(const upc::record& r) {
+    if (r.path.empty() || file_exists(r.path)) return false;
+    static const std::string volumes = "/Volumes/";
+    if (r.path.compare(0, volumes.size(), volumes) != 0) return true; // the startup volume is always there
+    const auto slash = r.path.find('/', volumes.size());
+    return file_exists(r.path.substr(0, slash));
+}
+
+#endif
+
+#ifdef _WIN32
 
 class cleanup_dialog : public CDialogImpl<cleanup_dialog> {
 public:
@@ -105,6 +124,8 @@ private:
     fb2k::CDarkModeHooks m_dark;
 };
 
+#endif // _WIN32
+
 struct live_tracks {
     std::map<upc::location, std::string> keys;
     std::map<std::string, metadb_handle_ptr> handle_of_key;
@@ -122,6 +143,13 @@ live_tracks scan_live() {
 }
 
 } // namespace
+
+#ifdef _WIN32
+bool show_cleanup_dialog(std::vector<cleanup_candidate>& items, const std::string& summary) {
+    cleanup_dialog dialog(items, summary);
+    return dialog.DoModal(core_api::get_main_window()) == IDOK;
+}
+#endif
 
 void run_cleanup() {
     if (!g_store.is_open()) return;
@@ -157,8 +185,7 @@ void run_cleanup() {
                                 << scan.orphans.size() << " have no track in foobar2000: " << valuable
                                 << " of them with plays or ratings, " << on_disk
                                 << " with the file still on disk (only not in the library or playlists).";
-    cleanup_dialog dialog(items, summary.c_str());
-    if (dialog.DoModal(core_api::get_main_window()) != IDOK) return;
+    if (!show_cleanup_dialog(items, summary.c_str())) return;
 
     std::map<std::string, upc::record> merged;
     std::vector<std::string> removes;

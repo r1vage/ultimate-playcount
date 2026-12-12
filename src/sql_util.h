@@ -31,7 +31,7 @@ inline std::string percent_encode(const std::string& in) {
             out += static_cast<char>(c);
         } else {
             char buf[4];
-            sprintf_s(buf, "%%%02X", c);
+            snprintf(buf, sizeof buf, "%%%02X", c);
             out += buf;
         }
     }

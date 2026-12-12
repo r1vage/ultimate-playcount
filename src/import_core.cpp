@@ -51,9 +51,14 @@ bool same_stats(const record& a, const record& b) {
 int64_t parse_local_datetime(const std::string& text) {
     std::tm tm{};
     char tail;
-    if (sscanf_s(text.c_str(), "%4d-%2d-%2d %2d:%2d:%2d%c", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour,
-                 &tm.tm_min, &tm.tm_sec, &tail, 1u) != 6)
-        return 0;
+#ifdef _WIN32
+    const int fields = sscanf_s(text.c_str(), "%4d-%2d-%2d %2d:%2d:%2d%c", &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
+                                &tm.tm_hour, &tm.tm_min, &tm.tm_sec, &tail, 1u);
+#else
+    const int fields = sscanf(text.c_str(), "%4d-%2d-%2d %2d:%2d:%2d%c", &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
+                              &tm.tm_hour, &tm.tm_min, &tm.tm_sec, &tail);
+#endif
+    if (fields != 6) return 0;
     if (tm.tm_year < 1971 || tm.tm_mon < 1 || tm.tm_mon > 12 || tm.tm_mday < 1 || tm.tm_mday > 31) return 0;
     tm.tm_year -= 1900;
     tm.tm_mon -= 1;

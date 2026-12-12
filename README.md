@@ -272,6 +272,20 @@ scripts\build.ps1          # builds x64 Release, runs the tests, writes dist\foo
 scripts\install-test.ps1   # copies the build into a portable foobar2000 (close it first; never your real profile)
 ```
 
+### macOS
+
+You need Xcode (or the command line tools), CMake 3.20 or newer and python3. The same `sdk/` folder is used: its
+Xcode projects build the SDK libraries.
+
+```sh
+scripts/build-mac.sh       # builds arm64 + x86_64, runs the tests, writes dist/foo_ultimate_playcount.fb2k-component
+ARCHS=arm64 scripts/build-mac.sh   # one architecture only
+```
+
+`scripts/package.py` can also put the Windows DLL and the macOS bundle into one `.fb2k-component`
+(`--dll` and `--mac`). On macOS the settings pages are in the same place, but they apply as you type (there is no
+Apply button), and the Clean database list is a native window.
+
 Where things are:
 
 - `src/play_counter.h`: the counting logic. It does not need foobar2000.
@@ -279,4 +293,6 @@ Where things are:
 - `src/lastfm*.cpp`, `src/listenbrainz*.cpp`: Last.fm and ListenBrainz.
 - `src/time_format.h`: how dates are written as text.
 - `src/main.cpp`: the foobar2000 side (playback, fields, menus, imports).
+- `src/preferences.cpp`, `src/cleanup.cpp`, `src/foo_ultimate_playcount.rc`: the Windows dialogs. `mac/`: the same
+  pages and the Clean database window for macOS (Cocoa). `src/config.cpp`: the settings both share.
 - `tests/core_tests.cpp`: unit tests for the parts that do not need foobar2000.
