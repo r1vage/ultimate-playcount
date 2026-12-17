@@ -97,6 +97,19 @@ std::string fetch_feedback(const std::string& user, int score, std::vector<upc::
     }
 }
 
+// A cheap look at both lists (one entry each): their totals and newest dates. A new love or hate becomes the newest
+// entry and a removed one lowers the total, so the same answer as last time means nothing changed. Empty on error.
+std::string feedback_seen(const std::string& user, abort_callback& abort) {
+    std::string out;
+    for (int score : {1, -1}) {
+        const auto page = with_retries<upc::feedback_page>(
+            abort, [&] { return upc::parse_feedback(http_get(upc::feedback_url(user, score, 1, 0), abort)); });
+        if (!page.error.empty()) return {};
+        out += std::to_string(page.total) + ":" + std::to_string(page.newest) + " ";
+    }
+    return out;
+}
+
 std::string fetch_loved(const std::string& user, std::vector<upc::lastfm_row>& loved,
                         std::vector<upc::lastfm_row>& hated, abort_callback& abort) {
     auto error = fetch_feedback(user, 1, loved, abort);
@@ -231,7 +244,11 @@ constexpr int64_t after_track = 30; // the scrobbler needs a moment to send the 
 constexpr int64_t overlap = 86400;
 constexpr int64_t compare_every = 86400;
 int64_t g_due = 0;      // main thread: unix time of the next sync
-int64_t g_loved_at = 0; // main thread: when the loved tracks were last fetched (not after every track)
+int64_t g_loved_at = 0; // main thread: when the loved tracks were last checked (not after every track)
+// Worker thread: feedback_seen() at the last full download, and when it was. A full download at least once a day
+// also picks up what the check can't see (ListenBrainz renaming or re-mapping a recording).
+std::string g_feedback_seen;
+int64_t g_feedback_read_at = 0;
 std::atomic<bool> g_syncing{false};
 fb2k::objRef g_timer;
 
@@ -285,11 +302,22 @@ void auto_tick() {
         }
         bool loved_changed = false;
         if (error.empty() && loved_too) {
-            error = fetch_loved(user, loved, hated, abort);
-            if (error.empty()) loved_changed = g_store.set_loved(loved, hated);
+            const std::string seen = feedback_seen(user, abort); // empty (failed): read it all anyway
+            if (seen.empty() || seen != g_feedback_seen || unix_now() - g_feedback_read_at >= 86400) {
+                error = fetch_loved(user, loved, hated, abort);
+                if (error.empty()) {
+                    loved_changed = g_store.set_loved(loved, hated);
+                    g_feedback_seen = seen;
+                    g_feedback_read_at = unix_now();
+                    if (cfg::debug.get() || cfg::log_brief.get())
+                        FB2K_console_formatter() << log_prefix << "ListenBrainz: read " << loved.size() << " loved, "
+                                                 << hated.size() << " hated tracks"
+                                                 << (loved_changed ? "" : " (no change)");
+                }
+            }
         }
         if (!error.empty()) FB2K_console_formatter() << log_prefix << "ListenBrainz: " << error.c_str();
-        if (!added->empty() && cfg::debug.get())
+        if (!added->empty() && (cfg::debug.get() || cfg::log_brief.get()))
             FB2K_console_formatter() << log_prefix << "ListenBrainz: " << added->size() << " new listens";
         if (added->empty() && !loved_changed) return;
         fb2k::inMainThread([added, loved_changed] {

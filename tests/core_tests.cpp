@@ -448,7 +448,11 @@ static void test_listenbrainz_loved() {
         {"recording_mbid":"id-1","score":1,"track_metadata":{"artist_name":"Muse","track_name":"Hysteria"}},
         {"recording_mbid":null,"recording_msid":"x","score":1,"track_metadata":{"artist_name":"A","track_name":"T"}},
         {"recording_mbid":"id-3","score":1,"track_metadata":null}]})");
-    CHECK(f.error.empty() && f.total == 3 && f.raw_count == 3 && f.items.size() == 3);
+    CHECK(f.error.empty() && f.total == 3 && f.raw_count == 3 && f.items.size() == 3 && f.newest == 0);
+    const auto top = upc::parse_feedback(R"({"total_count":2612,"feedback":[{"created":1797510464,"score":1,
+        "recording_mbid":"id-g","track_metadata":{"artist_name":"Girlpool","track_name":"123"}}]})");
+    CHECK(top.error.empty() && top.total == 2612 && top.newest == 1797510464);
+    CHECK(upc::parse_feedback(R"({"total_count":0,"feedback":[]})").newest == 0);
     CHECK(f.items[2].mbid == "id-3" && f.items[2].artist.empty());
     CHECK(upc::parse_feedback(R"({"code":404,"error":"Cannot find user: x"})").error_code == 404);
     CHECK(!upc::parse_feedback("<html>").error.empty());

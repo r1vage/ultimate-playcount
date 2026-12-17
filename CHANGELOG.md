@@ -3,6 +3,21 @@
 What changed in each version of Ultimate Playcount, in plain words. The list starts at version 0.14.0; everything
 the component can do is in the [README](README.md).
 
+## [0.20.0] - 2026-12-17
+
+### Added
+
+- **Log plays, skips and fetches (short)** on the Counting page: one console line per counted play, skip,
+  Last.fm lookup, new ListenBrainz listens and download of your loved / hated tracks, with the track and counts only
+  and no timings. Off by default.
+
+### Changed
+
+- Your ListenBrainz loved and hated tracks are no longer downloaded in full every 10 minutes. A quick look (one entry
+  of each list) shows whether anything changed; only then, at startup and once a day is the whole list read. For
+  2,600 loved tracks that is about 1.5 KB instead of 1.5 MB every 10 minutes. A change made on the website still shows
+  within 10 minutes.
+
 ## [0.19.0] - 2026-12-17
 
 ### Added

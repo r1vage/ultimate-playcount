@@ -248,7 +248,7 @@ private:
                 if (!t.loved && was_loved) ++m_unloved;
             }
             // the slow background refresh only shows in the summary lines, not one line per track
-            if (cfg::debug.get() && strcmp(j.why, "background") != 0)
+            if ((cfg::debug.get() || cfg::log_brief.get()) && strcmp(j.why, "background") != 0)
                 FB2K_console_formatter() << log_prefix << "Last.fm (" << j.why << "): " << j.artist.c_str() << " - "
                                          << j.title.c_str() << ": " << t.playcount << " plays"
                                          << (t.loved ? ", loved" : "") << ", " << t.times.size() << " dates"

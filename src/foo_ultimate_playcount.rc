@@ -3,11 +3,11 @@
 
 LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
 
-IDD_PREFERENCES DIALOGEX 0, 0, 340, 140
+IDD_PREFERENCES DIALOGEX 0, 0, 340, 153
 STYLE DS_SETFONT | WS_CHILD
 FONT 8, "MS Shell Dlg", 400, 0, 0x1
 BEGIN
-    GROUPBOX        "Counting",IDC_STATIC,7,7,326,123
+    GROUPBOX        "Counting",IDC_STATIC,7,7,326,136
     LTEXT           "Count a play after:",IDC_STATIC,13,19,70,8
     CONTROL         "",IDC_MODE_PERCENT,"Button",BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP,86,19,10,10
     EDITTEXT        IDC_PERCENT,98,17,28,13,ES_NUMBER
@@ -19,9 +19,10 @@ BEGIN
     LTEXT           "Seconds: or the whole track if it's shorter. Streams and tracks of unknown length: 60 seconds.",IDC_STATIC,13,35,314,16
     CONTROL         "Ignore tracks outside of library (never count or rate them)",IDC_IGNORE_OUTSIDE,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,13,59,314,10
     CONTROL         "Log play counting details to the console",IDC_DEBUG,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,13,72,314,10
-    CONTROL         "Log every playback event foobar2000 sends (new track, stop, seek, edited, stream track info)",IDC_LOG_EVENTS,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,13,85,314,10
-    CONTROL         "Count skips: a track you stop or change after at least a second, before it counts as played",IDC_COUNT_SKIPS,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,13,98,314,10
-    LTEXT           "Shown by %upc_skipcount%, %upc_last_skipped% and %upc_last_skipped_ts%. A track that plays to its end is no skip.",IDC_STATIC,23,110,304,16
+    CONTROL         "Log plays, skips and fetches to the console, short (track and counts, no timings)",IDC_LOG_BRIEF,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,13,85,314,10
+    CONTROL         "Log every playback event foobar2000 sends (new track, stop, seek, edited, stream track info)",IDC_LOG_EVENTS,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,13,98,314,10
+    CONTROL         "Count skips: a track you stop or change after at least a second, before it counts as played",IDC_COUNT_SKIPS,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,13,111,314,10
+    LTEXT           "Shown by %upc_skipcount%, %upc_last_skipped% and %upc_last_skipped_ts%. A track that plays to its end is no skip.",IDC_STATIC,23,123,304,16
 END
 
 IDD_PREFS_RECORDS DIALOGEX 0, 0, 340, 334

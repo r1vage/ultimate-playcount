@@ -40,7 +40,8 @@ bool next_page(bool forward, int64_t oldest, int64_t newest, int64_t& max_ts, in
 struct feedback_page {
     std::vector<lastfm_row> items; // artist, track (empty when ListenBrainz doesn't know them), mbid
     size_t raw_count = 0;
-    size_t total = 0;              // loved tracks in all
+    size_t total = 0;              // loved (or hated) tracks in all
+    int64_t newest = 0;            // `created` of the first entry: ListenBrainz lists the newest first. 0 = none
     int error_code = 0;
     std::string error;             // empty = fine
 };

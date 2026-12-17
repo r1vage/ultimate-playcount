@@ -110,6 +110,7 @@ Preferences › Tools › Ultimate Playcount. There are sub-pages **Records and 
 | Ignore tracks outside of library | Off. When on, those tracks are never counted or rated. |
 | Count skips | Off. When on, a track you stop or change after at least a second, before it counted as a play, adds a skip. A track that plays to its end is not a skip, and neither is the playlist ending or foobar2000 closing. Skips are counted from the moment you switch this on. |
 | Log play counting details | Off. Prints to the console each play start, how long you listened, and whether it was logged. It also prints each Last.fm lookup, except the slow background ones. |
+| Log plays, skips and fetches (short) | Off. One short line per counted play, skip, Last.fm lookup, new ListenBrainz listens and download of your loved / hated tracks: the track and its counts, no timings. When play counting details is also on, those longer lines print instead. |
 | Log every playback event | Off. For finding problems: prints every event foobar2000 sends. |
 | Record key (restart) | See **How tracks are told apart** below. |
 | Ignore upper/lower case in the key (restart) | On. "Of The" and "of the" are one song. |
@@ -226,6 +227,8 @@ original artist of a cover is often left out). Your listens keep the name they w
 
 - New listens and your loved tracks are fetched by themselves: at startup, half a minute after a track ends and
   every 10 minutes (the checkbox turns this off). The first time, this downloads your whole history.
+- For the loved and hated tracks, the 10-minute check asks for only the newest entry of each list and the totals.
+  The whole list is read only when those changed, at startup, and once a day.
 - Once a day your listen total on ListenBrainz is compared with what is stored here. When more are missing than
   before, the whole history is read again, so listens sent late are picked up.
 - **Library › Ultimate Playcount › Sync ListenBrainz history...** does the same by hand, shows how many are new, and

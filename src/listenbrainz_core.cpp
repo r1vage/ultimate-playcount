@@ -71,7 +71,8 @@ feedback_page parse_feedback(const std::string& json) {
     }
     {
         statement head(db, "SELECT json_valid(?1), json_extract(?1,'$.error'), json_extract(?1,'$.code'),"
-                           "json_type(?1,'$.feedback'), json_extract(?1,'$.total_count')");
+                           "json_type(?1,'$.feedback'), json_extract(?1,'$.total_count'),"
+                           "json_extract(?1,'$.feedback[0].created')");
         if (head.s) sqlite3_bind_text(head.s, 1, json.c_str(), -1, SQLITE_TRANSIENT);
         if (!head.s || sqlite3_step(head.s) != SQLITE_ROW || !sqlite3_column_int(head.s, 0)) {
             out.error = unreadable;
@@ -83,6 +84,7 @@ feedback_page parse_feedback(const std::string& json) {
             out.error = unreadable;
         } else {
             out.total = static_cast<size_t>(sqlite3_column_int64(head.s, 4));
+            out.newest = sqlite3_column_int64(head.s, 5);
             statement rows(db, "SELECT json_extract(value,'$.track_metadata.artist_name'),"
                                "json_extract(value,'$.track_metadata.track_name'),"
                                "COALESCE(json_extract(value,'$.recording_mbid'),"

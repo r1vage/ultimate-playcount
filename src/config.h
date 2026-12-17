@@ -38,6 +38,7 @@ extern cfg_bool lastfm_feeds;     // the standard playcount / first / last playe
 extern cfg_bool count_skips;      // log a skip when a track is left before it counted as played
 extern cfg_bool ignore_outside;
 extern cfg_bool debug;
+extern cfg_bool log_brief;        // console: one short line per counted play, skip and fetch, no timings
 extern cfg_bool auto_clean;       // remove records of deleted files automatically
 extern cfg_int auto_clean_days;
 extern cfg_bool auto_backup;      // at startup, when the last one is older than auto_backup_days

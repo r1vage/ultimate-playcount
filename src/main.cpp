@@ -328,6 +328,7 @@ public:
 
 private:
     static bool debug() { return cfg::debug.get(); }
+    static bool brief() { return !debug() && cfg::log_brief.get(); } // debug prints the long form instead
     static double clock_now() {
         return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     }
@@ -378,6 +379,7 @@ private:
         if (debug())
             FB2K_console_formatter() << log_prefix << "Skipped after " << pfc::format_float(m_counter.listened(), 0, 1)
                                      << " s: " << m_track;
+        else if (brief()) FB2K_console_formatter() << log_prefix << "Skipped: " << m_track;
         update_records(pfc::list_single_ref_t<metadb_handle_ptr>(m_track), [](upc::record&, int64_t) {}, m_key, false,
                        true);
     }
@@ -387,6 +389,7 @@ private:
             FB2K_console_formatter() << log_prefix << "Logged: listened "
                                      << pfc::format_float(m_counter.listened(), 0, 1) << " s >= threshold "
                                      << pfc::format_float(m_counter.threshold(), 0, 1) << " s: " << m_track;
+        else if (brief()) FB2K_console_formatter() << log_prefix << "Played: " << m_track;
         update_records(pfc::list_single_ref_t<metadb_handle_ptr>(m_track), [](upc::record& r, int64_t now) {
             ++r.playcount;
             r.last_played = now;
