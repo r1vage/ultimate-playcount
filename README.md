@@ -93,7 +93,8 @@ Playcount › Records and fields, then restart). Do not switch one on while that
   mixed. With several tracks selected you see totals and the earliest and latest dates.
 - **Right-click › Ultimate Playcount:** Rating (set 1 to 5, one up, one down, clear); **Love**, **Hate** and
   **Unlove** (here, on ListenBrainz with a user token and on Last.fm once signed in) and the same three **(this
-  computer only)**, which send nothing; **Update from Last.fm** and **Forget Last.fm numbers**. A track is loved,
+  computer only)**, which send nothing; **Update from Last.fm**, **Update from ListenBrainz** and **Forget Last.fm
+  numbers**. A track is loved,
   hated or neither: **Unlove** clears a hate too. Last.fm has no hate, so **Hate** unloves the track there.
 - **Library › Ultimate Playcount** has four parts: imports from other components, Last.fm, ListenBrainz, and
   **Clean database...**.
@@ -147,6 +148,11 @@ Good to know:
   knows cannot be matched. The preview counts them.
 - foo_playcount's data can only be read while foo_playcount is installed. Library and playlist tracks are
   imported.
+- **Going back to foo_playcount:** install it, restart foobar2000, then **Library › Ultimate Playcount › Export for
+  foo_playcount...** writes your play counts, first and last played, added dates and ratings in foo_playcount's own
+  XML format. Import that file with foo_playcount's command in Library › Playback Statistics. foo_playcount has to
+  be installed first because its file finds tracks by an ID only foo_playcount can make; tracks it has not seen yet
+  are left out, and the export says how many. Loved marks, skips and the play history have no place in its format.
 - **Import from Enhanced Playback Statistics...** keeps its two kinds of data apart. Its Last.fm scrobbles become
   the Last.fm numbers of tracks that have none yet. Its local plays go to the play history only (the ones from
   before the history's first play of the track). No play count, date, rating or loved mark changes. The component
@@ -227,20 +233,27 @@ original artist of a cover is often left out). Your listens keep the name they w
 
 - New listens and your loved tracks are fetched by themselves: at startup, half a minute after a track ends and
   every 10 minutes (the checkbox turns this off). The first time, this downloads your whole history.
+- Right-click › **Update from ListenBrainz** fetches them now, also with the checkbox off. ListenBrainz can't be
+  asked about one track, so this gets all new listens.
+- With **Log plays, skips and fetches (short)** on (and always after **Update from ListenBrainz**), the console shows
+  each new listen with the track it counted for and that track's listens, or that no track matches it.
 - For the loved and hated tracks, the 10-minute check asks for only the newest entry of each list and the totals.
   The whole list is read only when those changed, at startup, and once a day.
 - Once a day your listen total on ListenBrainz is compared with what is stored here. When more are missing than
   before, the whole history is read again, so listens sent late are picked up.
 - **Library › Ultimate Playcount › Sync ListenBrainz history...** does the same by hand, shows how many are new, and
   adds them only after you say yes, with a backup first. **Download all ListenBrainz history...** reads the whole
-  history again by hand.
+  history again and makes the listens here match it: listens ListenBrainz no longer has (deleted there, or
+  duplicates it dropped) are removed here too. It shows how many first, and removes none when that would be more than
+  a quarter of them.
 - The loved and hated tracks are stored here, so they show without a connection. A Love, Hate or Unlove made offline
   shows at once, is kept (also over a restart) and sent when ListenBrainz can be reached again.
 - The **(this computer only)** entries change the mark here and send nothing.
 - **Import loved tracks from ListenBrainz...** sets the loved mark here for them. Nothing is unmarked, and a track
   you marked as hated here stays hated.
 - ListenBrainz listens are kept apart from your local plays and from Last.fm. Listens you delete on ListenBrainz
-  stay here.
+  stay here until the next **Download all ListenBrainz history...**. When ListenBrainz has fewer listens than are
+  here, the daily comparison says so in the console.
 - Sent to ListenBrainz: the requests for your public listens and loved tracks and, with a token, Love / Hate / Unlove (a
   track without a `MUSICBRAINZ_TRACKID` tag is first looked up by artist and title). Listens are not submitted.
 

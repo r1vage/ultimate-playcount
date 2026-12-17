@@ -14,6 +14,7 @@
 #include "config.h"
 #include "core.h"
 #include "listenbrainz_core.h"
+#include "time_format.h"
 
 namespace cfg = upc_cfg;
 
@@ -116,10 +117,46 @@ std::string fetch_loved(const std::string& user, std::vector<upc::lastfm_row>& l
     return error.empty() ? fetch_feedback(user, -1, hated, abort) : error;
 }
 
-// Redraws the tracks the new listens can belong to (same artist or recording id). Main thread.
-void refresh_listened(const std::vector<upc::lastfm_row>& added) {
+bool log_on() { return cfg::debug.get() || cfg::log_brief.get(); }
+
+// One console line per new listen: when, what, and which track it now counts for, so a listen that doesn't reach
+// a track can be told from one that never arrived. `candidates`: the tracks with the listens' artists or ids.
+void log_listens(const std::vector<upc::lastfm_row>& added, metadb_handle_list_cref candidates) {
+    struct counted {
+        std::vector<int64_t> times;
+        std::string name;
+    };
+    std::vector<counted> tracks;
+    for (const auto& t : candidates) {
+        std::vector<std::string> mkeys;
+        std::string mbid, artist, title;
+        if (!listen_keys(t->query_v2_(), mkeys, mbid)) continue;
+        names_of(t, artist, title);
+        tracks.push_back({g_store.listen_times(mkeys, mbid), artist + " - " + title});
+    }
+    for (const auto& r : added) {
+        pfc::string_formatter line;
+        line << "ListenBrainz: new listen " << upc::format_date(r.at).c_str() << " " << r.artist.c_str() << " - "
+             << r.track.c_str();
+        size_t hits = 0;
+        const counted* first = nullptr;
+        for (const auto& t : tracks)
+            if (std::binary_search(t.times.begin(), t.times.end(), r.at) && !hits++) first = &t;
+        if (!first) {
+            line << ": no track matches it (needs the same MUSICBRAINZ_TRACKID tag, or exactly this artist and title)";
+        } else {
+            line << ": counted for " << first->name.c_str() << ", now " << first->times.size() << " listens";
+            if (hits > 1) line << " (and " << hits - 1 << " more tracks)";
+        }
+        FB2K_console_formatter() << log_prefix << line;
+    }
+}
+
+// Redraws the tracks the new listens can belong to (same artist or recording id), and logs the listens. Main thread.
+void refresh_listened(const std::vector<upc::lastfm_row>& added, bool log = log_on()) {
     const auto tracks = known_tracks();
     if (added.size() > 500) {
+        if (log) FB2K_console_formatter() << log_prefix << "ListenBrainz: " << added.size() << " new listens";
         metadb_io::get()->dispatch_refresh(tracks);
         return;
     }
@@ -141,6 +178,10 @@ void refresh_listened(const std::vector<upc::lastfm_row>& added) {
     for (size_t i = 0; i < tracks.get_count(); ++i)
         if (hit[i]) changed.add_item(tracks[i]);
     if (changed.get_count()) metadb_io::get()->dispatch_refresh(changed);
+    if (log && !added.empty()) {
+        if (added.size() <= 20) log_listens(added, changed);
+        else FB2K_console_formatter() << log_prefix << "ListenBrainz: " << added.size() << " new listens";
+    }
 }
 
 // Sends the waiting Love / Hate / Unlove. Throws when ListenBrainz can't be reached; what is left stays queued.
@@ -252,14 +293,15 @@ int64_t g_feedback_read_at = 0;
 std::atomic<bool> g_syncing{false};
 fb2k::objRef g_timer;
 
-void auto_tick() {
+// `asked`: right-click > Update from ListenBrainz: now, even with the automatic fetching off.
+void sync_tick(bool asked) {
     const std::string user = cfg::listenbrainz_user.get().c_str();
     if (user.empty() || !g_store.is_open() || g_syncing) return;
     const int64_t now = unix_now();
-    if (now < g_due) return;
+    if (!asked && now < g_due) return;
     g_due = now + auto_every;
     const std::string token = cfg::listenbrainz_token.get().c_str();
-    if (!cfg::listenbrainz_auto.get()) {
+    if (!asked && !cfg::listenbrainz_auto.get()) {
         // Fetching is off, but a Love made offline still has to arrive.
         if (!token.empty() && !g_store.pending_loves().empty())
             the_worker().add([token](abort_callback& abort) { send_loves(token, abort); });
@@ -274,7 +316,7 @@ void auto_tick() {
     if (compare) cfg::listenbrainz_checked = now;
     const int64_t gap = cfg::listenbrainz_gap.get();
     g_syncing = true;
-    the_worker().add([user, token, since, loved_too, compare, gap](abort_callback& abort) {
+    the_worker().add([user, token, since, loved_too, compare, gap, asked](abort_callback& abort) {
         struct done {
             ~done() { g_syncing = false; }
         } reset;
@@ -295,6 +337,10 @@ void auto_tick() {
                 error = fetch_listens(user, 0, rows, abort);
                 if (error.empty()) g_store.add_listens(rows, added.get());
             }
+            if (remote >= 0 && remote < local())
+                FB2K_console_formatter() << log_prefix << "ListenBrainz has " << remote << " listens, " << local()
+                                         << " are here: Library > Ultimate Playcount > Download all ListenBrainz "
+                                            "history... removes the ones it no longer has";
             if (remote >= 0 && error.empty()) {
                 const int64_t left = (std::max<int64_t>)(remote - local(), 0);
                 fb2k::inMainThread([left] { cfg::listenbrainz_gap = left; });
@@ -317,19 +363,18 @@ void auto_tick() {
             }
         }
         if (!error.empty()) FB2K_console_formatter() << log_prefix << "ListenBrainz: " << error.c_str();
-        if (!added->empty() && (cfg::debug.get() || cfg::log_brief.get()))
-            FB2K_console_formatter() << log_prefix << "ListenBrainz: " << added->size() << " new listens";
+        else if (asked && added->empty()) FB2K_console_formatter() << log_prefix << "ListenBrainz: no new listens";
         if (added->empty() && !loved_changed) return;
-        fb2k::inMainThread([added, loved_changed] {
+        fb2k::inMainThread([added, loved_changed, asked] {
+            if (!added->empty()) refresh_listened(*added, asked || log_on()); // also logs them
             if (loved_changed) metadb_io::get()->dispatch_refresh(known_tracks());
-            else refresh_listened(*added);
         });
     });
 }
 
 class auto_sync : public initquit {
 public:
-    void on_init() override { g_timer = fb2k::registerTimer(5.0, auto_tick); }
+    void on_init() override { g_timer = fb2k::registerTimer(5.0, [] { sync_tick(false); }); }
     void on_quit() override {
         g_timer.release();
         the_worker().stop();
@@ -340,6 +385,20 @@ FB2K_SERVICE_FACTORY(auto_sync);
 } // namespace
 
 void listenbrainz_track_ended() { g_due = unix_now() + after_track; }
+
+void listenbrainz_update_now() {
+    if (std::string(cfg::listenbrainz_user.get().c_str()).empty()) {
+        popup_message::g_show("Enter your ListenBrainz user name first: Preferences > Tools > Ultimate Playcount > "
+                              "ListenBrainz.",
+                              "Update from ListenBrainz");
+        return;
+    }
+    if (g_syncing) {
+        FB2K_console_formatter() << log_prefix << "ListenBrainz: already fetching";
+        return;
+    }
+    sync_tick(true);
+}
 
 void listenbrainz_love(metadb_handle_list_cref tracks, int score) {
     if (std::string(cfg::listenbrainz_user.get().c_str()).empty() || !g_store.is_open()) return;
@@ -441,31 +500,54 @@ void run_listenbrainz_sync(bool everything) {
                            [&](const auto& a, const auto& b) { return !order(a, b) && !order(b, a); }),
                rows.end());
     const size_t fresh = g_store.count_new_listens(result->rows);
+    // The whole history makes the listens here match ListenBrainz: the ones it no longer has (deleted there, or
+    // duplicates it dropped) go here too. Not when that would be over a quarter of them: more likely a short download.
+    const size_t here = g_store.listens_total();
+    size_t gone = everything ? g_store.count_gone_listens(result->rows) : 0;
+    const bool too_many = gone > here / 4;
     pfc::string_formatter msg;
     msg << "ListenBrainz sent " << result->rows.size() << " listens" << (since ? " since your last sync" : "")
         << ".\n\nNew: " << fresh << "\nAlready here: " << result->rows.size() - fresh;
-    if (!fresh) {
-        popup_message::g_show(msg << "\n\nNothing to add.", title);
+    if (everything) msg << "\nHere but no longer on ListenBrainz: " << gone;
+    if (too_many) {
+        msg << "\n\nThat is more than a quarter of the " << here << " listens here, so none are removed: the download "
+               "may have stopped short.";
+        gone = 0;
+    }
+    if (!fresh && !gone) {
+        popup_message::g_show(msg << "\n\nNothing to change.", title);
         return;
     }
     msg << "\n\nListenBrainz has no per-track number to ask for, so the listens are kept as they come and counted per "
            "track here: a listen belongs to a track when its MusicBrainz recording id (MUSICBRAINZ_TRACKID) is the "
            "same or its artist and title are exactly the same (case and extra spaces ignored). They are kept apart "
            "from the plays counted here; the listenbrainz_ fields show them. A backup of your Ultimate Playcount "
-           "database is made first. Add them now?";
+           "database is made first. ";
+    if (fresh && gone) msg << "Add the new ones and remove the ones ListenBrainz no longer has?";
+    else if (gone) msg << "Remove the listens ListenBrainz no longer has?";
+    else msg << "Add them now?";
     if (uMessageBox(core_api::get_main_window(), msg, title, MB_YESNO | MB_ICONQUESTION) != IDYES) return;
 
     pfc::string8 backup;
-    size_t added = 0;
+    std::vector<upc::lastfm_row> added;
+    size_t removed = 0;
     try {
         backup = make_backup("listenbrainz");
-        added = g_store.add_listens(result->rows);
+        g_store.add_listens(result->rows, &added);
+        if (gone) removed = g_store.remove_gone_listens(result->rows);
     } catch (const std::exception& e) {
-        popup_message::g_complain("Ultimate Playcount: could not save the ListenBrainz listens, nothing was changed", e);
+        if (backup.is_empty())
+            popup_message::g_complain("Ultimate Playcount: could not save the ListenBrainz listens, nothing was changed", e);
+        else
+            popup_message::g_complain(PFC_string_formatter() << "Ultimate Playcount: could not save the ListenBrainz "
+                                                                "listens. The backup made before: " << backup, e);
         return;
     }
-    metadb_io::get()->dispatch_refresh(known_tracks());
-    popup_message::g_show(PFC_string_formatter() << "Added " << added << " listens.\n\nBackup: " << backup, title);
+    if (removed) metadb_io::get()->dispatch_refresh(known_tracks());
+    refresh_listened(added);
+    popup_message::g_show(PFC_string_formatter() << "Added " << added.size() << " listens, removed " << removed
+                                                 << ".\n\nBackup: " << backup,
+                          title);
 }
 
 } // namespace upc_fb

@@ -49,6 +49,8 @@ std::string http_post_json(const std::string& url, const std::string& json, cons
 void run_listenbrainz_sync(bool everything);
 // The automatic sync: shortly after a track ends, and every few minutes. Love / Unlove is sent when a token is set.
 void listenbrainz_track_ended();
+// Right-click > Update from ListenBrainz: the same sync, now, with its result in the console.
+void listenbrainz_update_now();
 // `score`: 1 = love, -1 = hate, 0 = neither (Unlove).
 void listenbrainz_love(metadb_handle_list_cref tracks, int score);
 // The user's loved tracks, with a progress dialog. False if aborted or failed (the user was told).

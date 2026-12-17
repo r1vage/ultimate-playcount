@@ -3,6 +3,22 @@
 What changed in each version of Ultimate Playcount, in plain words. The list starts at version 0.14.0; everything
 the component can do is in the [README](README.md).
 
+## [0.22.0] - 2026-12-17
+
+### Added
+
+- **Export for foo_playcount** (Library › Ultimate Playcount): writes play counts, dates and ratings as an XML file
+  that foo_playcount imports, for going back to it. foo_playcount must be installed first.
+- **Update from ListenBrainz** (right-click › Ultimate Playcount): fetches new listens and loved tracks right away.
+
+### Changed
+
+- **ListenBrainz in the console** names each new listen and the track it counted for (with its listens now), or
+  says no track matches it, instead of only "1 new listens".
+- **Download all ListenBrainz history** also removes the listens ListenBrainz no longer has (deleted there, or
+  duplicates it dropped), after showing how many. Before, they stayed and were counted, so a track could show more
+  ListenBrainz listens than ListenBrainz itself.
+
 ## [0.21.0] - 2026-12-17
 
 ### Added

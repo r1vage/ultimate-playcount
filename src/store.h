@@ -99,6 +99,10 @@ public:
     // plays and from Last.fm. Returns how many of `rows` were new (same name key and time = already there).
     size_t add_listens(const std::vector<lastfm_row>& rows, std::vector<lastfm_row>* added = nullptr);
     size_t count_new_listens(const std::vector<lastfm_row>& rows) const;
+    // `rows`: the whole history as ListenBrainz has it now. Counts / removes the stored listens it no longer has
+    // (deleted there, or duplicates it dropped). Returns how many. remove_gone_listens throws std::runtime_error.
+    size_t count_gone_listens(const std::vector<lastfm_row>& rows) const;
+    size_t remove_gone_listens(const std::vector<lastfm_row>& rows);
     // Unix times of the listens that belong to a track: those under any of its match keys and those carrying its
     // recording id or one given to a listen under those keys. Oldest first, a listen found twice is counted once.
     std::vector<int64_t> listen_times(const std::vector<std::string>& mkeys, const std::string& mbid = {}) const;

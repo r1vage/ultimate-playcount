@@ -426,6 +426,21 @@ static void test_listenbrainz() {
         s.open(path); // loaded from disk, the id index too
         CHECK(s.listens_total() == 4 && (s.listen_times({}, "map-1") == std::vector<int64_t>{100, 300}));
         CHECK(s.add_listens({{"Muse", "Hysteria", "", "", 400}}) == 1 && s.listens_latest() == 400);
+        CHECK(s.add_listens({{"Muse", "Hysteria", "", "map-1", 301}}) == 1); // a double ListenBrainz dropped later
+        // ListenBrainz's whole history now: the double at 301 and the 400 listen are gone there
+        const std::vector<upc::lastfm_row> now = {{"MUSE", "hysteria", "", "", 200}, {"Muse", "Hysteria", "", "map-1", 300},
+                                                  {"Other Spelling", "Song", "", "map-1", 100},
+                                                  {"Arkells", "Leather Jacket", "", "", 50}};
+        CHECK(s.count_gone_listens(now) == 2 && s.listens_total() == 6);
+        CHECK(s.remove_gone_listens(now) == 2 && s.remove_gone_listens(now) == 0);
+        const auto muse = upc::match_key("Muse", "Hysteria");
+        CHECK((s.listen_times({muse}, "map-1") == std::vector<int64_t>{100, 200, 300}));
+        CHECK(s.listens_total() == 4 && s.listens_latest() == 300 && s.artist_listens("muse") == 2);
+    }
+    {
+        upc::store s;
+        s.open(path); // the removal is on disk
+        CHECK(s.listens_total() == 4 && (s.listen_times({}, "map-1") == std::vector<int64_t>{100, 300}));
     }
     for (auto ext : {"", "-wal", "-shm"}) std::filesystem::remove(path + ext, ec);
 }
@@ -593,6 +608,70 @@ static void test_read_playcount2003() {
         threw = true;
     }
     CHECK(threw);
+    std::filesystem::remove_all(dir, ec);
+}
+
+static void test_foo_playcount_export() {
+    // Two entries copied from a real foo_playcount export (the Friendly dates depend on the time zone).
+    upc::foo_playcount_entry a;
+    a.id = 0x03b2a6156956bd82;
+    a.rec.playcount = 4;
+    a.rec.first_played = a.rec.added = 1267554650; // 129120282500000000
+    a.rec.last_played = 1442318718;                // 130867923180000000
+    a.paths = {"E:\\rivage\\Music\\A Static Lullaby\\08 - Life In A Museum.mp3"};
+    upc::foo_playcount_entry b;
+    b.id = 0x7113ddfa9a8b7094;
+    b.rec.added = 1267554650;
+    b.rec.rating = 5;
+    b.paths = {"E:\\x\\06 - I'm With You.mp3", "E:\\x\\Tom & Jerry <\"1\">.mp3"};
+    upc::foo_playcount_entry empty; // nothing but an ID: Count="0" and no dates
+    empty.id = 1;
+
+    const std::string d = upc::format_date(1267554650), l = upc::format_date(1442318718);
+    const std::string want =
+        "<PlaybackStatistics Version=\"3.0\" Mapping=\"C653739F-14B3-4EF2-819B-A3E2883230AE\">\n"
+        "  <Entry ID=\"03b2a6156956bd82\" Count=\"4\" FirstPlayed=\"129120282500000000\" FirstPlayedFriendly=\"" + d +
+        "\" LastPlayed=\"130867923180000000\" LastPlayedFriendly=\"" + l + "\" Added=\"129120282500000000\" "
+        "AddedFriendly=\"" + d + "\" >\n"
+        "<Item Path=\"E:\\rivage\\Music\\A Static Lullaby\\08 - Life In A Museum.mp3\"></Item>  </Entry>\n"
+        "  <Entry ID=\"7113ddfa9a8b7094\" Count=\"0\" Added=\"129120282500000000\" AddedFriendly=\"" + d +
+        "\" Rating=\"234\" RatingFriendly=\"5\" >\n"
+        "<Item Path=\"E:\\x\\06 - I&apos;m With You.mp3\"></Item><Item Path=\"E:\\x\\Tom &amp; Jerry "
+        "&lt;&quot;1&quot;&gt;.mp3\"></Item>  </Entry>\n"
+        "  <Entry ID=\"0000000000000001\" Count=\"0\" >\n  </Entry>\n"
+        "</PlaybackStatistics>";
+    CHECK(upc::foo_playcount_xml({a, b, empty}) == want);
+    // foo_playcount's 0-255 scale, as its exports show it
+    const int scale[] = {63, 106, 149, 191, 234};
+    for (uint32_t r = 1; r <= 5; ++r) {
+        b.rec.rating = r;
+        CHECK(upc::foo_playcount_xml({b}).find("Rating=\"" + std::to_string(scale[r - 1]) + "\" RatingFriendly=\"" +
+                                               std::to_string(r) + "\"") != std::string::npos);
+    }
+}
+
+static void test_read_foo_playcount_ids() {
+    const auto dir = std::filesystem::temp_directory_path() / "upc tests fp";
+    std::filesystem::create_directories(dir);
+    const auto path = dir / "metadb.sqlite";
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    sqlite3* db = nullptr;
+    CHECK(sqlite3_open(path.string().c_str(), &db) == SQLITE_OK);
+    sqlite3_close(db);
+    CHECK(upc::read_foo_playcount_ids(path.string()).empty()); // foo_playcount never ran
+    CHECK(sqlite3_open(path.string().c_str(), &db) == SQLITE_OK);
+    sqlite3_exec(db,
+                 "CREATE TABLE metadb_index_C653739F_14B3_4EF2_819B_A3E2883230AE (key INTEGER NOT NULL, filename "
+                 "TEXT NOT NULL UNIQUE PRIMARY KEY);"
+                 "INSERT INTO metadb_index_C653739F_14B3_4EF2_819B_A3E2883230AE VALUES "
+                 "(-1383003037282796103, '0+file://E:\\a.mp3'), (5, '2+file://E:\\b.cue');",
+                 nullptr, nullptr, nullptr);
+    sqlite3_close(db);
+    const auto ids = upc::read_foo_playcount_ids(path.string());
+    CHECK(ids.size() == 2);
+    CHECK(ids.at("0+file://E:\\a.mp3") == 0xecce9610a778fdb9); // the ID foo_playcount exported for that track
+    CHECK(ids.at("2+file://E:\\b.cue") == 5);
     std::filesystem::remove_all(dir, ec);
 }
 
@@ -1013,6 +1092,8 @@ int main() {
     test_listenbrainz_loved();
     try {
         test_read_playcount2003();
+        test_read_foo_playcount_ids();
+        test_foo_playcount_export();
         test_store();
         test_store_v2();
         test_store_ids();

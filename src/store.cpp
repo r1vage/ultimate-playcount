@@ -737,6 +737,50 @@ size_t store::count_new_listens(const std::vector<lastfm_row>& rows) const {
     return fresh;
 }
 
+namespace {
+// Stored listens (match key, time) that aren't in `rows`.
+std::vector<std::pair<std::string, int64_t>> gone_listens(
+    const std::unordered_map<std::string, std::vector<int64_t>>& stored, const std::vector<lastfm_row>& rows) {
+    std::unordered_map<std::string, std::unordered_set<int64_t>> remote;
+    for (auto& r : rows) remote[match_key(r.artist, r.track)].insert(r.at);
+    std::vector<std::pair<std::string, int64_t>> out;
+    for (auto& [key, times] : stored) {
+        const auto it = remote.find(key);
+        for (const auto at : times)
+            if (it == remote.end() || !it->second.count(at)) out.emplace_back(key, at);
+    }
+    return out;
+}
+} // namespace
+
+size_t store::count_gone_listens(const std::vector<lastfm_row>& rows) const {
+    std::lock_guard lock(m_lock);
+    return gone_listens(m_listens, rows).size();
+}
+
+size_t store::remove_gone_listens(const std::vector<lastfm_row>& rows) {
+    std::lock_guard lock(m_lock);
+    const auto gone = gone_listens(m_listens, rows);
+    if (gone.empty()) return 0;
+    exec("BEGIN");
+    try {
+        statement del(m_db, "DELETE FROM listens WHERE mkey = ? AND played_at = ?");
+        for (auto& [key, at] : gone) {
+            sqlite3_bind_text(del.s, 1, key.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(del.s, 2, at);
+            if (sqlite3_step(del.s) != SQLITE_DONE)
+                throw std::runtime_error(std::string("SQLite write failed: ") + sqlite3_errmsg(m_db));
+            sqlite3_reset(del.s);
+        }
+        exec("COMMIT");
+    } catch (...) {
+        sqlite3_exec(m_db, "ROLLBACK", nullptr, nullptr, nullptr);
+        throw;
+    }
+    load_listens(); // the per-artist, per-album and recording id totals too
+    return gone.size();
+}
+
 size_t store::add_listens(const std::vector<lastfm_row>& rows, std::vector<lastfm_row>* new_rows) {
     std::lock_guard lock(m_lock);
     size_t fresh = 0;

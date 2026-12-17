@@ -2,6 +2,7 @@
 // Import helpers with no foobar2000 dependency: merging, Playcount 2003's stored format, date parsing.
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "store.h"
@@ -42,5 +43,21 @@ struct pc2003_data {
 
 // Reads Playcount 2003's data from foobar2000's metadb.sqlite, read-only. Throws std::runtime_error.
 pc2003_data read_playcount2003(const std::string& metadb_path);
+
+// foo_playcount's index GUID: the Mapping its XML names, and its table in metadb.sqlite.
+constexpr char foo_playcount_mapping[] = "C653739F-14B3-4EF2-819B-A3E2883230AE";
+
+// The ID foo_playcount gave each track, by "<subsong>+<path>" (e.g. "0+file://E:\..."), as foobar2000 keeps them in
+// metadb.sqlite, read-only. Empty if foo_playcount never ran. Throws std::runtime_error.
+std::unordered_map<std::string, uint64_t> read_foo_playcount_ids(const std::string& metadb_path);
+
+struct foo_playcount_entry {
+    uint64_t id = 0;
+    record rec;
+    std::vector<std::string> paths; // native paths of the tracks sharing the ID
+};
+
+// The XML foo_playcount's own export writes and its import reads (Library > Playback Statistics).
+std::string foo_playcount_xml(const std::vector<foo_playcount_entry>& entries);
 
 } // namespace upc

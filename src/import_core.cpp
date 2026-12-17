@@ -1,5 +1,6 @@
 #include "import_core.h"
 #include "maintenance.h"
+#include "time_format.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -20,6 +21,54 @@ uint32_t read_u32(const unsigned char* p) {
 
 // Playcount 2003's index GUID; the table without _data maps "<subsong>+<path>" to the record's hash.
 constexpr char pc2003_map[] = "metadb_index_BE36C585_58CE_4465_9825_F2CA30CCEEED";
+
+// foobar2000's metadb.sqlite, opened read-only: we never write to foobar2000's own database.
+struct ro_metadb {
+    sqlite3* db = nullptr;
+    explicit ro_metadb(const std::string& path) {
+        std::string uri = "file:";
+        for (char c : path) {
+            if (c == '\\') uri += '/';
+            else if (c == '%' || c == '?' || c == '#') uri += c == '%' ? "%25" : c == '?' ? "%3f" : "%23";
+            else uri += c;
+        }
+        uri += "?mode=ro";
+        if (sqlite3_open_v2(uri.c_str(), &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nullptr) != SQLITE_OK) {
+            std::string err = db ? sqlite3_errmsg(db) : "out of memory";
+            sqlite3_close(db);
+            throw std::runtime_error("cannot open " + path + ": " + err);
+        }
+        sqlite3_busy_timeout(db, 5000);
+    }
+    ~ro_metadb() { sqlite3_close(db); }
+    ro_metadb(const ro_metadb&) = delete;
+    ro_metadb& operator=(const ro_metadb&) = delete;
+
+    template <typename F> void query(const std::string& sql, const char* missing, F&& row) {
+        sqlite3_stmt* s = nullptr;
+        if (sqlite3_prepare_v2(db, sql.c_str(), -1, &s, nullptr) != SQLITE_OK)
+            throw std::runtime_error(std::string(missing) + sqlite3_errmsg(db));
+        int rc;
+        while ((rc = sqlite3_step(s)) == SQLITE_ROW) row(s);
+        sqlite3_finalize(s);
+        if (rc != SQLITE_DONE) throw std::runtime_error(std::string("reading failed: ") + sqlite3_errmsg(db));
+    }
+};
+
+std::string xml_escape(const std::string& in) {
+    std::string out;
+    for (char c : in) {
+        switch (c) {
+        case '&': out += "&amp;"; break;
+        case '<': out += "&lt;"; break;
+        case '>': out += "&gt;"; break;
+        case '"': out += "&quot;"; break;
+        case '\'': out += "&apos;"; break;
+        default: out += c;
+        }
+    }
+    return out;
+}
 
 } // namespace
 
@@ -85,35 +134,8 @@ std::vector<int64_t> parse_played_times_ms(const std::string& text) {
 }
 
 pc2003_data read_playcount2003(const std::string& metadb_path) {
-    sqlite3* db = nullptr;
-    // Read-only: we never write to foobar2000's own database.
-    std::string uri = "file:";
-    for (char c : metadb_path) {
-        if (c == '\\') uri += '/';
-        else if (c == '%' || c == '?' || c == '#') uri += c == '%' ? "%25" : c == '?' ? "%3f" : "%23";
-        else uri += c;
-    }
-    uri += "?mode=ro";
-    if (sqlite3_open_v2(uri.c_str(), &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nullptr) != SQLITE_OK) {
-        std::string err = db ? sqlite3_errmsg(db) : "out of memory";
-        sqlite3_close(db);
-        throw std::runtime_error("cannot open " + metadb_path + ": " + err);
-    }
-    struct closer {
-        sqlite3* db;
-        ~closer() { sqlite3_close(db); }
-    } close_db{db};
-    sqlite3_busy_timeout(db, 5000);
-
-    auto query = [&](const std::string& sql, auto&& row) {
-        sqlite3_stmt* s = nullptr;
-        if (sqlite3_prepare_v2(db, sql.c_str(), -1, &s, nullptr) != SQLITE_OK)
-            throw std::runtime_error(std::string("Playcount 2003 data not found: ") + sqlite3_errmsg(db));
-        int rc;
-        while ((rc = sqlite3_step(s)) == SQLITE_ROW) row(s);
-        sqlite3_finalize(s);
-        if (rc != SQLITE_DONE) throw std::runtime_error(std::string("reading failed: ") + sqlite3_errmsg(db));
-    };
+    ro_metadb db(metadb_path);
+    auto query = [&](const std::string& sql, auto&& row) { db.query(sql, "Playcount 2003 data not found: ", row); };
 
     const std::string map = std::string("\"") + pc2003_map + "\"", data = std::string("\"") + pc2003_map + "_data\"";
     pc2003_data out;
@@ -142,6 +164,51 @@ pc2003_data read_playcount2003(const std::string& metadb_path) {
         out.rows.push_back(std::move(r));
     });
     return out;
+}
+
+std::unordered_map<std::string, uint64_t> read_foo_playcount_ids(const std::string& metadb_path) {
+    std::string table = std::string("metadb_index_") + foo_playcount_mapping;
+    std::replace(table.begin(), table.end(), '-', '_');
+    ro_metadb db(metadb_path);
+    std::unordered_map<std::string, uint64_t> out;
+    bool exists = false;
+    db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '" + table + "'", "",
+             [&](sqlite3_stmt*) { exists = true; });
+    if (!exists) return out;
+    db.query("SELECT filename, key FROM \"" + table + "\"", "foo_playcount's track IDs not readable: ",
+             [&](sqlite3_stmt* s) {
+                 const auto* name = reinterpret_cast<const char*>(sqlite3_column_text(s, 0));
+                 if (name) out[name] = static_cast<uint64_t>(sqlite3_column_int64(s, 1));
+             });
+    return out;
+}
+
+std::string foo_playcount_xml(const std::vector<foo_playcount_entry>& entries) {
+    // Byte for byte as foo_playcount writes it: no XML declaration, LF line ends, Windows FILETIME dates with the
+    // same date in local time beside them, ratings on its 0-255 scale.
+    static constexpr int rating_scale[] = {0, 63, 106, 149, 191, 234};
+    auto date = [](std::string& out, const char* name, int64_t unix) {
+        if (!unix) return;
+        const int64_t filetime = (unix + 11644473600LL) * 10000000LL;
+        out += std::string(" ") + name + "=\"" + std::to_string(filetime) + "\" " + name + "Friendly=\"" +
+               format_date(unix) + "\"";
+    };
+    std::string out = std::string("<PlaybackStatistics Version=\"3.0\" Mapping=\"") + foo_playcount_mapping + "\">\n";
+    for (const auto& e : entries) {
+        char id[17];
+        std::snprintf(id, sizeof id, "%016llx", static_cast<unsigned long long>(e.id));
+        out += std::string("  <Entry ID=\"") + id + "\" Count=\"" + std::to_string(e.rec.playcount) + "\"";
+        date(out, "FirstPlayed", e.rec.first_played);
+        date(out, "LastPlayed", e.rec.last_played);
+        date(out, "Added", e.rec.added);
+        if (e.rec.rating >= 1 && e.rec.rating <= 5)
+            out += " Rating=\"" + std::to_string(rating_scale[e.rec.rating]) + "\" RatingFriendly=\"" +
+                   std::to_string(e.rec.rating) + "\"";
+        out += " >\n";
+        for (const auto& p : e.paths) out += "<Item Path=\"" + xml_escape(p) + "\"></Item>";
+        out += "  </Entry>\n";
+    }
+    return out + "</PlaybackStatistics>";
 }
 
 } // namespace upc

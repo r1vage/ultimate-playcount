@@ -3,6 +3,7 @@
 #include <chrono>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <set>
 
@@ -927,19 +928,31 @@ constexpr GUID guid_lastfm_items = {0xe41b6a07, 0x2d58, 0x4f93, {0xa0, 0x1c, 0x7
 class menu_lastfm : public contextmenu_item_simple {
 public:
     GUID get_parent() override { return guid_menu_lastfm; }
-    unsigned get_num_items() override { return 2; }
-    void get_item_name(unsigned i, pfc::string_base& out) override {
-        out = i == 0 ? "Update from Last.fm" : "Forget Last.fm numbers";
+    // The numbers make the GUIDs and never change; `shown` is the order on screen.
+    enum { update, forget, listenbrainz, count };
+    static constexpr unsigned shown[count] = {update, listenbrainz, forget};
+    unsigned get_num_items() override { return count; }
+    void get_item_name(unsigned pos, pfc::string_base& out) override {
+        static const char* const names[] = {"Update from Last.fm", "Forget Last.fm numbers", "Update from ListenBrainz"};
+        out = names[shown[pos]];
     }
-    GUID get_item_guid(unsigned i) override { return nth_guid(guid_lastfm_items, i); }
-    bool get_item_description(unsigned i, pfc::string_base& out) override {
-        out = i == 0 ? "Asks Last.fm for the play count, loved mark and play dates of the selected tracks."
-                     : "Removes the stored Last.fm numbers of the selected tracks.";
+    GUID get_item_guid(unsigned pos) override { return nth_guid(guid_lastfm_items, shown[pos]); }
+    bool get_item_description(unsigned pos, pfc::string_base& out) override {
+        static const char* const texts[] = {
+            "Asks Last.fm for the play count, loved mark and play dates of the selected tracks.",
+            "Removes the stored Last.fm numbers of the selected tracks.",
+            // ListenBrainz can't be asked about one track: this fetches all new listens now.
+            "Fetches your new ListenBrainz listens and loved tracks now, and says in the console which track each "
+            "listen counted for."};
+        out = texts[shown[pos]];
         return true;
     }
-    void context_command(unsigned i, metadb_handle_list_cref tracks, const GUID&) override {
-        if (i == 0) lastfm_update(tracks);
-        else lastfm_forget(tracks);
+    void context_command(unsigned pos, metadb_handle_list_cref tracks, const GUID&) override {
+        switch (shown[pos]) {
+        case update: lastfm_update(tracks); break;
+        case forget: lastfm_forget(tracks); break;
+        default: listenbrainz_update_now();
+        }
     }
 };
 FB2K_SERVICE_FACTORY(menu_lastfm);
@@ -1228,6 +1241,70 @@ void import_foo_playcount() {
                         replace_rules);
 }
 
+void export_foo_playcount() {
+    const char title[] = "Export for foo_playcount";
+    std::unordered_map<std::string, uint64_t> ids;
+    try {
+        ids = upc::read_foo_playcount_ids(filesystem::g_get_native_path(core_api::pathInProfile("metadb.sqlite")).c_str());
+    } catch (const std::exception& e) {
+        popup_message::g_complain("Ultimate Playcount: could not read foo_playcount's track IDs", e);
+        return;
+    }
+    // foo_playcount's import finds tracks by its own ID, which only foo_playcount can make: foobar2000 keeps the ID
+    // of every track it has seen, so the export works once foo_playcount has run with these tracks.
+    constexpr char install_first[] = "Install foo_playcount and restart foobar2000 first: the export needs the ID "
+                                     "foo_playcount gives each track, and only foo_playcount can make it.";
+    if (ids.empty()) {
+        popup_message::g_show(PFC_string_formatter() << "foobar2000 has no foo_playcount track IDs.\n\n" << install_first,
+                              title);
+        return;
+    }
+    std::map<uint64_t, upc::foo_playcount_entry> by_id;
+    size_t with_data = 0, no_id = 0;
+    for (const auto& track : known_tracks()) {
+        std::string key;
+        if (!key_of(track, key)) continue;
+        const auto rec = g_store.get_stats(key);
+        if (!rec || (!rec->playcount && !rec->added && !rec->rating)) continue;
+        ++with_data;
+        const auto id = ids.find(std::to_string(track->get_subsong_index()) + "+" + track->get_path());
+        if (id == ids.end()) {
+            ++no_id;
+            continue;
+        }
+        auto& e = by_id[id->second];
+        // Tracks foo_playcount counts as one: one entry, numbers combined without adding up.
+        e.rec = e.paths.empty() ? *rec : upc::merge(e.rec, *rec);
+        e.id = id->second;
+        e.paths.push_back(native_path(track));
+    }
+    if (by_id.empty()) {
+        popup_message::g_show(PFC_string_formatter() << "Nothing to export: " << with_data << " library and playlist "
+                                                     << "tracks have numbers, none has a foo_playcount ID.\n\n" << install_first,
+                              title);
+        return;
+    }
+    pfc::string8 file = "playcount export.xml";
+    if (!fb2k::getOpenFileName(core_api::get_main_window(), "XML files|*.xml", 0, "xml", title, nullptr, file, TRUE))
+        return;
+    std::vector<upc::foo_playcount_entry> entries;
+    for (auto& [id, e] : by_id) entries.push_back(std::move(e));
+    std::ofstream out(fs_path(file), std::ios::binary);
+    out << upc::foo_playcount_xml(entries);
+    out.close();
+    if (!out) {
+        popup_message::g_complain(PFC_string_formatter() << "Ultimate Playcount: could not write " << file);
+        return;
+    }
+    pfc::string_formatter msg;
+    msg << "Exported " << entries.size() << " foo_playcount entries (" << with_data - no_id << " tracks) to:\n" << file;
+    if (no_id) msg << "\n\n" << no_id << " tracks with numbers have no foo_playcount ID yet and were left out. "
+                   << install_first;
+    msg << "\n\nImport it with foo_playcount's own command in Library > Playback Statistics. Loved marks, skips and "
+           "the play history have no place in its format.";
+    popup_message::g_show(msg, title);
+}
+
 void import_enhanced_stats() {
     if (cfg::enhanced_names.get()) {
         popup_message::g_show("Turn off \"Also provide Enhanced Playback Statistics fields\" in Preferences > Tools > "
@@ -1364,6 +1441,8 @@ constexpr menu_command import_commands[] = {
     {{0x2f6c4a18, 0x93d7, 0x4b5e, {0x8a, 0x61, 0xd0, 0x7e, 0x15, 0xb3, 0xc9, 0x44}},
      "Import from Enhanced Playback Statistics...",
      "Imports every dated play from Enhanced Playback Statistics (it must be installed).", import_enhanced_stats},
+    {{0xf9d56263, 0xdc79, 0x4efa, {0xaf, 0xb2, 0xee, 0xc3, 0x9d, 0xd8, 0x0e, 0x2a}}, "Export for foo_playcount...",
+     "Writes play counts, dates and ratings as an XML file foo_playcount can import.", export_foo_playcount},
 };
 constexpr menu_command lastfm_commands[] = {
     {{0xa4e19c73, 0x5d02, 0x4f86, {0x9b, 0x3a, 0x71, 0xc8, 0x0e, 0xd5, 0x62, 0xf9}},
