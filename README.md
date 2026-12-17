@@ -1,6 +1,6 @@
 # Ultimate Playcount (foo_ultimate_playcount)
 
-Play counts, play dates, ratings and loved marks for foobar2000 x64 (2.x), in one component. It can take the place
+Play counts, play dates, ratings and loved marks for foobar2000 2.x (64-bit and 32-bit), in one component. It can take the place
 of Playcount 2003, foo_playcount, Last.fm Playcount Sync and Enhanced Playback Statistics, and it brings in your
 numbers from Last.fm and ListenBrainz too.
 
@@ -287,7 +287,7 @@ You need Visual Studio 2022 (or Build Tools 2022) with *Desktop development with
 foobar2000 SDK (2026-10-01) and the SQLite 3.54.0 amalgamation are included in `sdk/` and `third_party/sqlite/`.
 
 ```powershell
-scripts\build.ps1          # builds x64 Release, runs the tests, writes dist\foo_ultimate_playcount-<version>.fb2k-component
+scripts\build.ps1          # builds x64 and x86 Release, runs the tests on both, writes dist\foo_ultimate_playcount-<version>.fb2k-component
 scripts\install-test.ps1   # copies the build into a portable foobar2000 (close it first; never your real profile)
 ```
 

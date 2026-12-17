@@ -3,6 +3,13 @@
 What changed in each version of Ultimate Playcount, in plain words. The list starts at version 0.14.0; everything
 the component can do is in the [README](README.md).
 
+## [0.21.0] - 2026-12-17
+
+### Added
+
+- **32-bit foobar2000.** The component file now holds both the 64-bit and the 32-bit (x86) version; foobar2000
+  picks the right one by itself.
+
 ## [0.20.0] - 2026-12-17
 
 ### Added

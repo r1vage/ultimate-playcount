@@ -9,6 +9,10 @@
       <Configuration>Release</Configuration>
       <Platform>x64</Platform>
     </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|Win32">
+      <Configuration>Release</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
   </ItemGroup>
   <PropertyGroup Label="Globals">
     <ProjectGuid>{3B8F2C61-0E4D-4A7B-9C55-2F1A6D7E8B90}</ProjectGuid>
@@ -23,8 +27,9 @@
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <PropertyGroup>
-    <OutDir>$(MSBuildThisFileDirectory)..\build\tests\$(Configuration)\</OutDir>
-    <IntDir>$(MSBuildThisFileDirectory)..\build\obj\tests\$(Configuration)\</IntDir>
+    <OutDir Condition="'$(Platform)'=='x64'">$(MSBuildThisFileDirectory)..\build\tests\$(Configuration)\</OutDir>
+    <OutDir Condition="'$(Platform)'!='x64'">$(MSBuildThisFileDirectory)..\build\tests\$(Platform)\$(Configuration)\</OutDir>
+    <IntDir>$(MSBuildThisFileDirectory)..\build\obj\tests\$(Platform)\$(Configuration)\</IntDir>
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
