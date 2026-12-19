@@ -48,7 +48,7 @@ std::string form_body(const lastfm_params& params);
 // The reply to a signed call. `path` is where the wanted value sits ("$.token", "$.session.key"); empty: only
 // whether it worked.
 struct call_reply {
-    std::string value;
+    std::string value, user;
     int error_code = 0;
     std::string error; // empty = fine
 };

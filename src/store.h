@@ -31,13 +31,15 @@ struct lastfm_row {
     int64_t at = 0; // unix time, 0 = not given
 };
 
-// For comparing names: ASCII upper case folded, spaces collapsed. Nothing cleverer.
+// For comparing names: invariant Unicode lowercase, spaces collapsed. Nothing cleverer.
 std::string match_key(const std::string& artist, const std::string& title);
 
 // A Love / Hate / Unlove that ListenBrainz has not confirmed yet.
 struct pending_love {
     std::string artist, title, mbid; // mbid empty: looked up when it is sent
     int score = 1;                   // ListenBrainz's own scale: 1 = love, -1 = hate, 0 = neither
+    int64_t operation = 0;
+    bool conflict = false;
 };
 
 // What Last.fm itself reports for one track of the user.
@@ -60,6 +62,8 @@ public:
     void close();
     bool is_open() const;
 
+    uint64_t revision() const;
+    void bind_account(bool listenbrainz, const std::string& user, bool clear);
     std::optional<record> get(const std::string& key) const;
     // Numbers only, labels left empty: cheap enough for display fields evaluated per row.
     std::optional<record> get_stats(const std::string& key) const;
@@ -72,7 +76,9 @@ public:
     void put_many(const std::vector<std::pair<std::string, record>>& recs, const std::vector<std::string>& removes = {},
                   const std::vector<std::pair<std::string, std::string>>& moves = {},
                   const std::vector<std::pair<std::string, int64_t>>& new_plays = {},
-                  const std::vector<std::pair<std::string, int64_t>>& new_skips = {});
+                  const std::vector<std::pair<std::string, int64_t>>& new_skips = {},
+                  std::optional<uint64_t> expected = {}, const std::string& pattern = {},
+                  const std::vector<std::pair<std::string, lastfm_track>>& snapshots = {}, bool* committed = nullptr);
     // Writes `rec` unless the key already has a record, as one step: safe against another thread writing the same
     // key at the same time. Throws std::runtime_error on failure.
     void add_if_missing(const std::string& key, const record& rec);
@@ -92,17 +98,23 @@ public:
     std::optional<lastfm_track> get_lastfm_track(const std::string& key) const;
     // Same without the dates, cheap enough for display fields evaluated per row.
     std::optional<lastfm_track> get_lastfm_summary(const std::string& key) const;
+    bool set_lastfm_loved(const std::string& key, bool loved);
     void forget_lastfm(const std::vector<std::string>& keys);
 
     // ListenBrainz offers no per-track number, so its listens are kept as they come (`album` = release name) and
     // tied to a track by MusicBrainz recording id or by exact artist and title (match_key). Apart from the local
     // plays and from Last.fm. Returns how many of `rows` were new (same name key and time = already there).
-    size_t add_listens(const std::vector<lastfm_row>& rows, std::vector<lastfm_row>* added = nullptr);
-    size_t count_new_listens(const std::vector<lastfm_row>& rows) const;
-    // `rows`: the whole history as ListenBrainz has it now. Counts / removes the stored listens it no longer has
-    // (deleted there, or duplicates it dropped). Returns how many. remove_gone_listens throws std::runtime_error.
-    size_t count_gone_listens(const std::vector<lastfm_row>& rows) const;
-    size_t remove_gone_listens(const std::vector<lastfm_row>& rows);
+    size_t add_listens(const std::vector<lastfm_row>& rows, std::vector<lastfm_row>* added = nullptr,
+                       size_t* corrected = nullptr);
+    struct listen_plan {
+        uint64_t revision = 0;
+        size_t fresh = 0, corrected = 0, gone = 0;
+        std::vector<std::pair<std::string, int64_t>> approved;
+        bool remove = false;
+    };
+    listen_plan preview_listens(const std::vector<lastfm_row>& rows, bool complete) const;
+    size_t apply_listens(const std::vector<lastfm_row>& rows, const listen_plan& plan,
+                         std::vector<lastfm_row>* added = nullptr, size_t* corrected = nullptr);
     // Unix times of the listens that belong to a track: those under any of its match keys and those carrying its
     // recording id or one given to a listen under those keys. Oldest first, a listen found twice is counted once.
     std::vector<int64_t> listen_times(const std::vector<std::string>& mkeys, const std::string& mbid = {}) const;
@@ -115,14 +127,10 @@ public:
     void mark_loved(const std::string& mkey, const std::string& mbid, int score);
     // 1 = loved, -1 = hated, 0 = neither.
     int lb_score(const std::vector<std::string>& mkeys, const std::string& mbid = {}) const;
-    // Love / Hate / Unlove waiting to be sent, one per artist and title (the last one wins). queue_love shows it at once,
-    // and set_loved keeps showing it until finish_love says it arrived. finish_love is false when the track has been
-    // switched the other way meanwhile.
-    // The recording id ListenBrainz gave the listens stored under these match keys (a loved one first), or empty.
-    // A track without an id tag is loved and unloved through it, whatever name MusicBrainz gives the recording.
-    std::string listen_mbid(const std::vector<std::string>& mkeys) const;
+    // A name can stand in for an ID only when it maps to a single recording.
+    std::optional<std::string> listen_mbid(const std::vector<std::string>& mkeys) const;
     void queue_love(const pending_love& love);
-    bool finish_love(const pending_love& love);
+    bool finish_love(const pending_love& love, const std::string& resolved = {});
     std::vector<pending_love> pending_loves() const;
     int64_t listens_latest() const; // 0 = nothing stored
     size_t listens_total() const;
@@ -135,6 +143,15 @@ public:
     void backup_to(const std::string& utf8_path);
 
 private:
+    std::optional<std::string> unique_id(const std::vector<std::string>& keys) const;
+    void write_mark(const std::string& key, const std::string& id, int score);
+    void write_meta(const std::string& name, const std::string& value);
+    void write_snapshots(const std::vector<std::pair<std::string, lastfm_track>>& tracks);
+    void cache_snapshots(const std::vector<std::pair<std::string, lastfm_track>>& tracks);
+    void transfer_history(const std::vector<std::pair<std::string, std::string>>& moves,
+                          const std::unordered_set<std::string>& gone);
+    void migrate_names();
+    uint64_t m_revision = 0, m_listen_revision = 0;
     void exec(const char* sql);
     void write_row(sqlite3_stmt* insert, const std::string& key, const record& rec);
     void reload_history(const std::unordered_set<std::string>& keys); // plays, skips, Last.fm numbers of these keys
@@ -157,6 +174,7 @@ private:
     std::unordered_map<std::string, size_t> m_artist_listens, m_album_listens; // by folded artist [+ release]
     std::unordered_set<std::string> m_loved, m_loved_mbid;                      // ListenBrainz: match keys, ids
     std::unordered_set<std::string> m_hated, m_hated_mbid;
+    std::unordered_map<std::string, std::string> m_feedback_ids;
     size_t m_listens_total = 0;
     int64_t m_listens_latest = 0;
 };

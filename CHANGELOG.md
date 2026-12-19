@@ -3,6 +3,61 @@
 What changed in each version of Ultimate Playcount, in plain words. The list starts at version 0.14.0; everything
 the component can do is in the [README](README.md).
 
+## [0.30.0] - 2026-12-19
+
+### Upgrade
+
+- The database is upgraded the first time 0.30.0 starts, and a copy of the old file is kept next to it. Older
+  versions can't use the upgraded file. Copy `ultimate_playcount.db` before the first start; see
+  [Upgrading to 0.30.0](README.md#upgrading-to-0300).
+
+### Changed
+
+- **Last.fm and ListenBrainz accounts.** The database remembers whose service data it holds (at the first start: the
+  user names in Preferences). Entering another user name asks first whether to back up and clear that service's
+  stored numbers and unsent Love / Hate / Unlove; your own plays, ratings and marks stay. Answers that arrive for the
+  previous user are dropped. ListenBrainz checks that the token belongs to the user name before sending anything,
+  and the Last.fm sign-in has to be the same user as the user name.
+- **Last.fm error 33** (since 1 December personal API keys need Last.fm Pro for lookups and Love) pauses lookups and
+  Love with one console message, instead of failing for every track. **Update from Last.fm** tries again.
+- **Last.fm Love / Unlove** wait in the same queue as the lookups, so a Love and a lookup of the same track no
+  longer get in each other's way.
+- **Clean database** shows where a **Tags changed** record would be merged. A record counts as missing only when its
+  file is gone and its folder can be read, so a file in a locked or offline folder is never removed. Automatic
+  cleanup also keeps records with skips or dated plays, and its setting says that it goes by the last play or the
+  date added.
+- **Imports** from foo_playcount and Enhanced Playback Statistics check that the component is installed and that
+  Ultimate Playcount's own field names don't hide its values, skip tracks whose file tags carry the same fields, and
+  say how many rows they skipped. The Playcount 2003 import reports invalid rows and ratings above 5 (those leave
+  your rating unchanged).
+- **Import loved tracks** no longer changes the stored ListenBrainz loved list before you say yes.
+
+### Fixed
+
+- **Changing the record key, editing tags, or merging in Clean database** could double or lose play and skip dates
+  when records were swapped, renamed in a chain or split. The history is now rebuilt from the records as they were.
+  A file whose key didn't change no longer loses its record when another file with the same key is retagged.
+- **A record key pattern that isn't valid**, or that gives a track an empty key, is refused instead of used. Saying
+  No to moving the data to a new pattern now really keeps the old one in use.
+- **The upgrade of a database from an early version** could fail halfway and then refuse to open. It now happens in
+  one step, after the backup.
+- **Changes made while a preview was open** (a play during an import, a new listen during a sync) are no longer
+  overwritten: you are asked to run the command again.
+- **Play counting.** Stopping close to the end, or closing foobar2000, no longer counts the rest of the track as
+  heard. Time updates that arrive in a bunch count in full, and paused time doesn't count. A play that can't be
+  saved (database busy) is saved a few seconds later during playback.
+- **ListenBrainz Love / Hate** of two recordings with the same artist and title no longer overwrite each other.
+  A reply that isn't a clear "ok" keeps the action waiting instead of dropping it. **Update from ListenBrainz**
+  reads your loved and hated tracks right away.
+- **Download all ListenBrainz history** removes only the listens counted in its preview, and a download that stopped
+  short is reported as an error instead of looking complete. Corrected releases and recording ids are updated.
+- **Last.fm:** dates already stored are kept when a later page of dates fails, an answer for a track that was
+  retagged or forgotten meanwhile is dropped, and a single failed lookup is reported in the console.
+- **Names in other alphabets** (Cyrillic, Greek, accented letters) now match whatever their upper and lower case,
+  for ListenBrainz and for the Last.fm album comparison. The stored ListenBrainz data is converted by the upgrade.
+- **Love / Hate** of an ignored track, or after saving it here failed, is no longer sent to Last.fm or ListenBrainz.
+- Impossible dates in imports, such as 30 February, are skipped instead of becoming 1 March.
+
 ## [0.22.0] - 2026-12-17
 
 ### Added

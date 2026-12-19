@@ -70,7 +70,7 @@ BEGIN
     EDITTEXT        IDC_LASTFM_SECRET,66,53,200,13,ES_AUTOHSCROLL | ES_PASSWORD
     PUSHBUTTON      "Sign in to Last.fm...",IDC_LASTFM_SIGNIN,66,70,80,14
     LTEXT           "",IDC_LASTFM_SIGNED,152,73,175,8
-    LTEXT           "A free key: last.fm/api/account/create. Reading needs only the user name and key. To send Love / Unlove, add the key's shared secret and sign in once (your browser asks you to allow access). Kept in foobar2000's settings.",IDC_STATIC,13,89,314,24
+    LTEXT           "Personal API keys need Last.fm Pro for lookups and Love. Get a key at last.fm/api/account/create. For Love / Unlove, add its shared secret and sign in as the same user.",IDC_STATIC,13,89,314,24
     CONTROL         "Ask Last.fm about a track when it starts playing",IDC_LASTFM_UPDATE,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,13,117,314,10
     CONTROL         "Ask again half a minute after it ends, once the scrobble has arrived",IDC_LASTFM_ON_END,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,13,129,314,10
     CONTROL         "Ask about all tracks slowly in the background (one every 10 seconds)",IDC_LASTFM_BACKGROUND,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,13,141,314,10
@@ -99,10 +99,10 @@ STYLE DS_SETFONT | WS_CHILD
 FONT 8, "MS Shell Dlg", 400, 0, 0x1
 BEGIN
     GROUPBOX        "Cleanup (manual: Library > Ultimate Playcount > Clean database)",IDC_STATIC,7,7,326,44
-    CONTROL         "Automatically remove records of deleted files after",IDC_AUTO_CLEAN,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,13,19,180,10
+    CONTROL         "Remove missing files after inactivity of",IDC_AUTO_CLEAN,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,13,19,180,10
     EDITTEXT        IDC_AUTO_CLEAN_DAYS,195,17,32,13,ES_NUMBER
     LTEXT           "days",IDC_STATIC,231,19,30,8
-    LTEXT           "Never rated or loved ones; skipped when the drive is offline. A backup is made first.",IDC_STATIC,23,34,304,8
+    LTEXT           "Uses last play or date added. Keeps rated or marked tracks. Backs up first.",IDC_STATIC,23,34,304,8
 
     GROUPBOX        "Backups (folder ultimate_playcount_backups in the profile)",IDC_STATIC,7,57,326,42
     CONTROL         "Back up automatically at startup, every",IDC_AUTO_BACKUP,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,13,69,148,10

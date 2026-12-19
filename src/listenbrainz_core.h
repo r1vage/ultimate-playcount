@@ -50,6 +50,8 @@ std::string feedback_url(const std::string& user, int score, int count, size_t o
 
 // Finding the recording id of a track without one (needs the user token).
 std::string lookup_url(const std::string& artist, const std::string& title);
+std::string token_owner(const std::string& json);
+bool feedback_accepted(const std::string& json);
 std::string parse_lookup(const std::string& json); // the recording id, empty = not found
 // Body of POST /1/feedback/recording-feedback. `mbid` must be a plain recording id (see is_mbid).
 // `score`: 1 = love, -1 = hate, 0 = neither.

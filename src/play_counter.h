@@ -40,7 +40,9 @@ public:
         m_pos = position;
         m_listened = 0;
         m_clock = clock;
-        m_last_step = 0;
+        m_last_step = m_credit = 0;
+        m_intro = position > 0 && position <= 0.25 ? position : 0;
+        m_paused = m_ended = m_advanced = false;
     }
 
     void stop() { m_active = false; }
@@ -50,20 +52,39 @@ public:
     // busy for a while (tags being written, a slow panel) its time updates bunch up and the next one jumps
     // several seconds, which is still music heard. Seeks are reported separately (on_seek), so they never count.
     bool on_time(double position, double clock) {
-        if (!m_active) return false;
+        if (!m_active || m_paused) return false;
         const double step = position - m_pos;
-        const double cap = m_clock < 0 ? max_step : clock - m_clock + clock_slack;
+        const bool timed = m_clock >= 0;
+        const double elapsed = !timed ? max_step - clock_slack : (std::max)(0.0, clock - m_clock);
         m_pos = position;
         m_clock = clock;
         m_last_step = step;
-        if (step > 0) m_listened += (std::min)(step, cap);
+        if (step > 0) {
+            // Spend unused wall time once when several position updates arrive together.
+            const double available = elapsed + m_credit;
+            const double heard = (std::min)(step, available + clock_slack);
+            m_listened += heard;
+            m_credit = timed ? (std::max)(0.0, available - heard) : 0;
+            m_advanced = true;
+        } else if (step < 0) m_credit = 0;
         return check();
     }
 
     // Position change of the last tick: more than max_step means foobar2000 was busy (or a seek went unreported).
     double last_step() const { return m_last_step; }
 
-    void on_seek(double position) { m_pos = position; }
+    void on_seek(double position, double clock = -1) {
+        m_pos = position;
+        m_clock = clock;
+        m_intro = m_credit = 0;
+        m_advanced = false;
+    }
+
+    void on_pause(bool paused, double clock) {
+        m_paused = paused;
+        m_clock = clock;
+        m_credit = 0;
+    }
 
     // A "new track" for the same file that picks up where we are (not near the start) is the core
     // re-announcing the playing track after a refresh, not a replay: keep counting.
@@ -77,27 +98,25 @@ public:
     // A stop that starts another track is left to the new_track that follows (it may be a re-announce).
     static bool stop_ends_track(bool starting_another) { return !starting_another; }
 
-    // Call when the track ends (EOF or switching tracks). If playback got to the end, credits the last
-    // partial second, which the final tick misses. Returns true if that logs the play: the threshold is
-    // reached, or (track_end mode, infinite threshold) playback reached the end.
-    bool finish() {
-        if (!m_active) return false;
-        const bool at_end = m_length > 0 && m_length - m_pos <= max_step;
-        if (at_end && m_pos < m_length) {
-            m_listened += m_length - m_pos;
-            m_pos = m_length;
-        }
-        if (at_end && std::isinf(m_threshold) && !m_logged) return m_logged = true;
+    enum class end_reason { stopped, transition, eof };
+
+    bool finish(end_reason reason = end_reason::transition, double clock = -1) {
+        if (!m_active || m_ended) return false;
+        const double remaining = (std::max)(0.0, m_length - m_pos);
+        const double elapsed = clock < 0 || m_clock < 0 ? max_step : (std::max)(0.0, clock - m_clock) + m_credit;
+        const bool natural = reason == end_reason::eof ||
+            (reason == end_reason::transition && !m_paused && remaining <= max_step &&
+             (m_advanced || (clock >= 0 && elapsed >= remaining)) && remaining <= elapsed + clock_slack);
+        if (!natural || m_length <= 0) return false;
+        m_ended = true;
+        m_listened += m_intro + (std::min)(remaining, elapsed + clock_slack);
+        if (std::isinf(m_threshold) && !m_logged) return m_logged = true;
         return check();
     }
 
-    // After finish(): the track was left before its end without counting as played, after at least a second of
-    // listening. A track that played to its end is no skip, even if seeking made it miss the threshold.
     static constexpr double min_skip_seconds = 1.0;
     bool skipped() const {
-        if (!m_active || m_logged) return false;
-        const bool at_end = m_length > 0 && m_length - m_pos <= max_step;
-        return !at_end && m_listened >= min_skip_seconds;
+        return m_active && !m_logged && !m_ended && m_listened >= min_skip_seconds;
     }
 
     bool active() const { return m_active; }
@@ -113,6 +132,8 @@ private:
         return true;
     }
 
+    bool m_paused = false, m_ended = false, m_advanced = false;
+    double m_credit = 0, m_intro = 0;
     bool m_active = false;
     bool m_logged = false;
     double m_threshold = 0;

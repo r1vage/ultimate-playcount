@@ -5,6 +5,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <stdexcept>
+#include <unordered_map>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -29,16 +31,18 @@ std::string download(const std::string& url, abort_callback& abort, const std::s
     if (!token.empty()) request->add_header("Authorization", ("Token " + token).c_str());
     if (post_body) {
         http_request_post_v2::ptr post;
-        post ^= request;
+        if (!(post &= request)) throw std::runtime_error("HTTP POST is unavailable");
         post->set_post_data(post_body->data(), post_body->size(), content_type);
     }
     // run_ex: Last.fm explains its errors in the body of a 4xx reply.
-    file::ptr reply = request->run_ex(url.c_str(), abort);
+    const bool lastfm = url.rfind("https://ws.audioscrobbler.com/", 0) == 0;
+    file::ptr reply = lastfm ? request->run_ex(url.c_str(), abort) : request->run(url.c_str(), abort);
     std::string body;
     char buf[16384];
     for (;;) {
         const size_t n = reply->read(buf, sizeof buf, abort);
         if (!n) break;
+        if (body.size() + n > 32 * 1024 * 1024) throw std::runtime_error("Service reply too large");
         body.append(buf, n);
     }
     return body;
@@ -80,8 +84,35 @@ struct job {
     std::string album; // set when only this album's scrobbles count (lastfm_compare_album)
     metadb_handle_ptr track;
     clock_type::time_point not_before;
+    uint64_t generation = 0, serial = 0;
+    int action = 0; // 0 lookup, 1 Love, -1 Unlove
+    std::string secret, session;
     const char* why = ""; // for the log: what asked for it
 };
+
+std::atomic<bool> subscription_blocked{false};
+uint64_t serial = 0;
+std::unordered_map<std::string, uint64_t> forgotten;
+
+std::string album_of(const metadb_handle_ptr& track) {
+    if (!cfg::lastfm_compare_album.get()) return {};
+    static const auto album = compile("[%album%]");
+    pfc::string8 s;
+    track->format_title(nullptr, s, album, nullptr);
+    return s.c_str();
+}
+
+bool matches(const job& j) {
+    std::string key, artist, title;
+    return key_of(j.track, key) && key == j.key && names_of(j.track, artist, title) &&
+           artist == j.artist && title == j.title && album_of(j.track) == j.album;
+}
+
+// Caller holds lf_account.gate. Forget invalidates both waiting and already downloaded replies.
+bool current(const job& j) {
+    auto it = forgotten.find(j.key);
+    return lf_account.generation == j.generation && (it == forgotten.end() || it->second < j.serial);
+}
 
 class updater {
 public:
@@ -90,24 +121,31 @@ public:
     // Main thread. `front`: before the tracks already waiting.
     void add(job j, bool front, const std::string& user, const std::string& api_key) {
         std::lock_guard lock(m_mutex);
-        if (m_stop) return;
+        if (m_stop || subscription_blocked) return;
+        j.generation = lf_account.generation.load();
+        j.serial = ++serial;
         m_user = user;
         m_api_key = api_key;
         m_summary_every = static_cast<size_t>((std::max)(1, static_cast<int>(cfg::lastfm_summary_every.get())));
-        if (!m_queued.insert(j.key).second) { // already waiting
-            if (!front) return;
-            // e.g. far back in a library-wide run while the track plays now: it moves up, with the new timing
-            m_queue.erase(std::find_if(m_queue.begin(), m_queue.end(), [&](const job& q) { return q.key == j.key; }));
+        if (j.action) {
+            m_actions.push_back(std::move(j));
+        } else {
+            if (!m_queued.insert(j.key).second) { // already waiting
+                if (!front) return;
+                auto it = std::find_if(m_queue.begin(), m_queue.end(), [&](const job& q) { return q.key == j.key; });
+                if (it != m_queue.end()) m_queue.erase(it);
+            }
+            if (front) m_queue.push_front(std::move(j));
+            else m_queue.push_back(std::move(j));
         }
-        if (front) m_queue.push_front(std::move(j));
-        else m_queue.push_back(std::move(j));
         if (!m_thread.joinable()) m_thread = std::thread([this] { run(); });
         m_cv.notify_all();
     }
 
-    size_t clear() {
+    size_t clear(bool actions = false) {
         std::lock_guard lock(m_mutex);
         const size_t n = m_queue.size();
+        if (actions) m_actions.clear();
         m_queue.clear();
         m_queued.clear();
         return n;
@@ -115,7 +153,7 @@ public:
 
     size_t pending() {
         std::lock_guard lock(m_mutex);
-        return m_queue.size();
+        return m_queue.size() + m_actions.size();
     }
 
     void stop() {
@@ -136,27 +174,35 @@ private:
                 std::string user, key;
                 {
                     std::unique_lock lock(m_mutex);
-                    m_cv.wait(lock, [&] { return m_stop || !m_queue.empty(); });
+                    m_cv.wait(lock, [&] { return m_stop || !m_actions.empty() || !m_queue.empty(); });
                     if (m_stop) return;
-                    if (m_queue.front().not_before > clock_type::now()) {
+                    if (!m_actions.empty()) {
+                        j = std::move(m_actions.front());
+                        m_actions.pop_front();
+                    } else if (m_queue.front().not_before > clock_type::now()) {
                         // a track just ended: give the scrobbler a moment to reach Last.fm. A track that starts
                         // meanwhile goes in front of it and is looked up right away.
                         const auto until = m_queue.front().not_before;
                         m_cv.wait_until(lock, until, [&] {
-                            return m_stop || m_queue.empty() || m_queue.front().not_before <= clock_type::now();
+                            return m_stop || !m_actions.empty() || m_queue.empty() || m_queue.front().not_before <= clock_type::now();
                         });
                         if (m_stop) return;
                         continue;
+                    } else {
+                        j = std::move(m_queue.front());
+                        m_queue.pop_front();
+                        m_queued.erase(j.key);
                     }
-                    j = std::move(m_queue.front());
-                    m_queue.pop_front();
-                    m_queued.erase(j.key);
                     user = m_user;
                     key = m_api_key;
                 }
+                {
+                    std::lock_guard lock(lf_account.gate);
+                    if (!current(j) || subscription_blocked) continue;
+                }
                 process(j, user, key);
                 if (m_checked + m_failed >= m_summary_every) report(false);
-                else if (m_reported_any && !pending()) report(true); // the end of a long run
+                else if ((m_failed || m_reported_any) && !pending()) report(true); // the end of a long run
                 note_done(j.track);
                 m_abort.sleep(0.25); // Last.fm asks for no more than a few requests a second
             }
@@ -164,8 +210,45 @@ private:
         }
     }
 
+    bool denied(const job& j, int code) {
+        if (code != 33) return false;
+        std::lock_guard lock(lf_account.gate);
+        if (!current(j)) return true;
+        clear(true);
+        if (!subscription_blocked.exchange(true))
+            FB2K_console_formatter() << log_prefix << "Last.fm error 33. Lookups and Love paused. Check the API key owner's "
+                                      "Pro subscription, then request Update from Last.fm to retry.";
+        return true;
+    }
+
     void process(const job& j, const std::string& user, const std::string& api_key) {
         try {
+            if (!matches(j)) return;
+            if (j.action) {
+                int code = 0;
+                const auto error = with_retries(m_abort, code, [&](int& result) {
+                    const auto reply = signed_call({{"api_key", api_key}, {"artist", j.artist},
+                        {"method", j.action > 0 ? "track.love" : "track.unlove"}, {"sk", j.session}, {"track", j.title}},
+                        j.secret, "", m_abort);
+                    result = reply.error_code;
+                    return reply.error;
+                });
+                if (denied(j, code)) return;
+                if (!error.empty()) {
+                    FB2K_console_formatter() << log_prefix << "Last.fm feedback failed: " << error.c_str();
+                    if (upc::is_fatal_error(code)) {
+                        std::lock_guard lock(lf_account.gate);
+                        if (current(j)) clear(true);
+                    }
+                    return;
+                }
+                if (!matches(j)) return;
+                {
+                    std::lock_guard lock(lf_account.gate);
+                    if (!current(j) || g_store.set_lastfm_loved(j.key, j.action > 0)) return;
+                }
+                m_abort.sleep(0.25);
+            }
             upc::track_info info;
             int code = 0;
             // The exact title first: autocorrect can map it onto another track (say "You Should've" onto
@@ -183,7 +266,10 @@ private:
                 m_abort.sleep(0.25);
             }
             if (!error.empty()) {
+                if (denied(j, code)) return;
                 if (upc::is_fatal_error(code)) {
+                    std::lock_guard lock(lf_account.gate);
+                    if (!current(j)) return;
                     clear();
                     FB2K_console_formatter() << log_prefix << "Last.fm refused the request (" << error.c_str()
                                              << "). Check the user name and API key; the waiting tracks were dropped.";
@@ -197,12 +283,13 @@ private:
             t.playcount = info.playcount;
             t.loved = info.loved;
             t.fetched_at = unix_now();
-            // The dates are a bonus: if this reply isn't what we expect, the count and loved mark still stand.
-            // Comparing albums, the count is made from them, so without them there is nothing to store.
             const bool by_album = !j.album.empty();
-            const std::string album = upc::match_key(j.album, "");
-            // shortcut: 25 pages of 200 scrobbles; past 5,000 plays of one track the album count stops there.
-            for (int page = 1; info.playcount > 0 && page <= 25; ++page) {
+            const auto album = upc::match_key(j.album, "");
+            std::set<int64_t> all_dates;
+            int pages = 0, total = 0;
+            std::string dates_error;
+            for (int page = 1; info.playcount > 0; ++page) {
+                if (lf_account.generation != j.generation) return;
                 m_abort.sleep(0.25);
                 upc::track_page p;
                 const std::string e = with_retries(m_abort, code, [&](int& error_code) {
@@ -211,35 +298,49 @@ private:
                     error_code = p.error_code;
                     return p.error;
                 });
+                if (denied(j, code)) return;
                 if (!e.empty()) {
-                    if (!m_told_dates) {
-                        m_told_dates = true;
-                        FB2K_console_formatter() << log_prefix << "Last.fm: could not read the dates of the plays of "
-                                                 << j.artist.c_str() << " - " << j.title.c_str() << ": " << e.c_str();
-                    }
-                    if (by_album) {
-                        ++m_failed;
-                        m_last_error = e;
-                        return;
-                    }
+                    dates_error = e;
+                    break;
+                }
+                if (page == 1) { pages = p.pages; total = p.total; }
+                if (p.pages != pages || p.total != total || p.items.empty() || pages > 25) {
+                    dates_error = "Incomplete Last.fm date list";
                     break;
                 }
                 for (const auto& r : p.items)
-                    if (!by_album || upc::match_key(r.album, "") == album) t.times.push_back(r.at);
-                if (page >= p.pages) break;
+                    if (all_dates.insert(r.at).second && (!by_album || upc::match_key(r.album, "") == album))
+                        t.times.push_back(r.at);
+                if (page >= pages) break;
+            }
+            if (!dates_error.empty()) {
+                if (by_album) throw std::runtime_error(dates_error + ". Saved album data kept.");
+                ++m_failed;
+                m_last_error = dates_error + ". Retained previous dates.";
+                t.fetched_at -= 23 * 3600; // retry after an hour in the daily background sweep
             }
             if (by_album) t.playcount = static_cast<uint32_t>(t.times.size());
-            // The key from now, not from when the track was queued: its tags may have been edited since.
-            std::string key;
-            if (!key_of(j.track, key)) return;
-            upc::record r; // for a track without a record yet (playlist only)
+            if (!matches(j)) return;
+            upc::record r;
             r.added = unix_now();
             set_label(r, j.track);
-            g_store.add_if_missing(key, r);
-            const auto before = g_store.get_lastfm_summary(key);
+            std::optional<upc::lastfm_track> before;
+            {
+                std::lock_guard lock(lf_account.gate);
+                if (!current(j)) return;
+                g_store.add_if_missing(j.key, r);
+                before = g_store.get_lastfm_summary(j.key);
+                if (!dates_error.empty()) {
+                    t.times.clear();
+                    if (auto old = g_store.get_lastfm_track(j.key)) {
+                        if (old->times.size() > t.playcount) return;
+                        t.times = std::move(old->times);
+                    }
+                }
+                g_store.put_lastfm_track(j.key, t);
+            }
             const uint32_t was = before ? before->playcount : 0;
             const bool was_loved = before && before->loved;
-            g_store.put_lastfm_track(key, t);
             ++m_checked;
             if (t.playcount != was || t.loved != was_loved) {
                 ++m_updated;
@@ -297,7 +398,7 @@ private:
 
     std::mutex m_mutex;
     std::condition_variable m_cv;
-    std::deque<job> m_queue;
+    std::deque<job> m_queue, m_actions;
     std::set<std::string> m_queued;
     std::string m_user, m_api_key;
     bool m_stop = false;
@@ -309,7 +410,6 @@ private:
     std::string m_last_error;
     bool m_reported_any = false; // a summary line was printed: the end of the run gets one too
     std::atomic<size_t> m_summary_every{50};
-    bool m_told_dates = false;
     std::vector<metadb_handle_ptr> m_dirty;
     clock_type::time_point m_last_flush{};
 };
@@ -321,16 +421,10 @@ updater& the_updater() {
     return u;
 }
 
-class updater_quit : public initquit {
-public:
-    void on_quit() override { the_updater().stop(); }
-};
-FB2K_SERVICE_FACTORY(updater_quit);
-
 bool credentials(std::string& user, std::string& key) {
     user = cfg::lastfm_user.get().c_str();
     key = cfg::lastfm_key.get().c_str();
-    return !user.empty() && !key.empty();
+    return !user.empty() && user == lf_account.user && !key.empty();
 }
 
 constexpr int refresh_days = 30;
@@ -341,12 +435,7 @@ bool queue_track(const metadb_handle_ptr& track, bool front, std::chrono::second
     job j;
     j.why = why;
     if (is_ignored(track) || !key_of(track, j.key) || !names_of(track, j.artist, j.title)) return false;
-    if (cfg::lastfm_compare_album.get()) { // a track without an album tag counts all its scrobbles
-        static const auto album = compile("[%album%]");
-        pfc::string8 s;
-        track->format_title(nullptr, s, album, nullptr);
-        j.album = s.c_str();
-    }
+    j.album = album_of(track);
     j.track = track;
     j.not_before = clock_type::now() + delay;
     the_updater().add(std::move(j), front, user, api_key);
@@ -371,6 +460,7 @@ void lastfm_update(metadb_handle_list_cref tracks) {
                               "Update from Last.fm");
         return;
     }
+    subscription_blocked = false;
     // Reverse, so the first selected track is looked up first.
     for (size_t i = tracks.get_count(); i-- > 0;) queue_track(tracks[i], true, std::chrono::seconds(0), user, key, "on request");
 }
@@ -383,6 +473,8 @@ void lastfm_forget(metadb_handle_list_cref tracks) {
         if (key_of(track, key)) keys.insert(key);
     }
     try {
+        std::lock_guard lock(lf_account.gate);
+        for (const auto& key : keys) forgotten[key] = ++serial;
         g_store.forget_lastfm({keys.begin(), keys.end()});
     } catch (const std::exception& e) {
         popup_message::g_complain("Ultimate Playcount: could not forget the Last.fm numbers", e);
@@ -394,63 +486,31 @@ void lastfm_forget(metadb_handle_list_cref tracks) {
 void lastfm_love(metadb_handle_list_cref tracks, bool love) {
     const std::string key = cfg::lastfm_key.get().c_str(), secret = cfg::lastfm_secret.get().c_str(),
                       session = cfg::lastfm_session.get().c_str();
-    if (key.empty() || secret.empty() || session.empty()) return;
-    struct item {
-        std::string record, artist, title;
-    };
-    std::vector<item> items;
-    for (const auto& track : tracks) {
-        item i;
-        if (!names_of(track, i.artist, i.title)) continue;
-        key_of(track, i.record);
-        items.push_back(std::move(i));
+    if (key.empty() || secret.empty() || session.empty() || lf_account.user.empty() ||
+        lf_account.user != cfg::lastfm_session_user.get().c_str()) return;
+    if (subscription_blocked) {
+        FB2K_console_formatter() << log_prefix << "Last.fm feedback skipped. Check API access and run Update from Last.fm.";
+        return;
     }
-    if (items.empty()) return;
-    const metadb_handle_list refresh = tracks;
-    // shortcut: a Love that fails (offline) is only reported in the console, not kept and sent later as for
-    // ListenBrainz; add a queue if that turns out to matter.
-    fb2k::splitTask([=] {
-        auto& abort = fb2k::mainAborter();
-        size_t sent = 0;
-        std::string error;
-        try {
-            for (const auto& i : items) {
-                int code = 0;
-                const auto e = with_retries(abort, code, [&](int& error_code) {
-                    const auto r = signed_call({{"api_key", key},
-                                                {"artist", i.artist},
-                                                {"method", love ? "track.love" : "track.unlove"},
-                                                {"sk", session},
-                                                {"track", i.title}},
-                                               secret, "", abort);
-                    error_code = r.error_code;
-                    return r.error;
-                });
-                if (!e.empty()) {
-                    error = i.artist + " - " + i.title + ": " + e;
-                    if (upc::is_fatal_error(code)) break; // e.g. the session was revoked: every further one fails too
-                    continue;
-                }
-                ++sent;
-                // What %lastfm_loved% shows, without asking Last.fm again.
-                if (auto t = i.record.empty() ? std::nullopt : g_store.get_lastfm_track(i.record)) {
-                    t->loved = love;
-                    g_store.put_lastfm_track(i.record, *t);
-                }
-            }
-        } catch (const exception_aborted&) {
-            return;
-        } catch (const std::exception& e) {
-            error = e.what();
-        }
-        FB2K_console_formatter() << log_prefix << "Last.fm: sent " << sent << " " << (love ? "Love" : "Unlove")
-                                 << (error.empty() ? "" : ", failed: ") << error.c_str();
-        if (sent) fb2k::inMainThread([refresh] { metadb_io::get()->dispatch_refresh(refresh); });
-    });
+    for (const auto& track : tracks) {
+        job j;
+        if (!names_of(track, j.artist, j.title) || !key_of(track, j.key)) continue;
+        j.track = track;
+        j.album = album_of(track);
+        j.action = love ? 1 : -1;
+        j.secret = secret;
+        j.session = session;
+        j.why = "feedback";
+        the_updater().add(std::move(j), false, lf_account.user, key);
+    }
 }
 
-bool lastfm_sign_in(HWND parent, const std::string& key, const std::string& secret) {
+bool lastfm_sign_in(HWND parent, const std::string& user, const std::string& key, const std::string& secret) {
     const char* title = "Sign in to Last.fm";
+    if (user.empty() || user != lf_account.user) {
+        popup_message::g_show("Apply your Last.fm username first, then sign in.", title);
+        return false;
+    }
     if (key.empty() || secret.empty()) {
         popup_message::g_show("Enter your API key and its shared secret first (both are on last.fm/api/accounts).",
                               title);
@@ -490,6 +550,12 @@ bool lastfm_sign_in(HWND parent, const std::string& key, const std::string& secr
         popup_message::g_show(PFC_string_formatter() << "Last.fm: " << result->error.c_str(), title);
         return false;
     }
+    if (result->user.empty() || _stricmp(result->user.c_str(), user.c_str()) || lf_account.user != user) {
+        popup_message::g_show("The signed-in Last.fm account differs from the configured username.", title);
+        return false;
+    }
+    if (!lf_account.select(user)) return false;
+    cfg::lastfm_session_user = user.c_str();
     cfg::lastfm_key = key.c_str();
     cfg::lastfm_secret = secret.c_str();
     cfg::lastfm_session = result->value.c_str();
@@ -498,13 +564,13 @@ bool lastfm_sign_in(HWND parent, const std::string& key, const std::string& secr
 
 void lastfm_track_started(const metadb_handle_ptr& track) {
     std::string user, key;
-    if (!cfg::lastfm_update.get() || !g_store.is_open() || !credentials(user, key)) return;
+    if (subscription_blocked || !cfg::lastfm_update.get() || !g_store.is_open() || !credentials(user, key)) return;
     queue_track(track, true, std::chrono::seconds(0), user, key, "track started");
 }
 
 void lastfm_track_ended(const metadb_handle_ptr& track) {
     std::string user, key;
-    if (!cfg::lastfm_on_end.get() || !g_store.is_open() || !credentials(user, key)) return;
+    if (subscription_blocked || !cfg::lastfm_on_end.get() || !g_store.is_open() || !credentials(user, key)) return;
     queue_track(track, true, std::chrono::seconds(30), user, key, "track ended"); // the scrobble needs a moment to arrive
 }
 
@@ -543,6 +609,7 @@ void lastfm_update_all() {
                                            << "Last.fm updates.\n\nStart?",
                     title, MB_YESNO | MB_ICONQUESTION) != IDYES)
         return;
+    subscription_blocked = false;
     for (const auto& track : todo) queue_track(track, false, std::chrono::seconds(0), user, key, "update all");
 }
 
@@ -591,7 +658,7 @@ metadb_handle_list make_round() {
 
 void background_tick() {
     std::string user, key;
-    if (!cfg::lastfm_background.get() || !g_store.is_open() || !credentials(user, key) || the_updater().pending())
+    if (subscription_blocked || !cfg::lastfm_background.get() || !g_store.is_open() || !credentials(user, key) || the_updater().pending())
         return;
     if (!library_manager_v4::get()->is_initialized()) return;
     const auto now = unix_now();
@@ -611,14 +678,27 @@ void background_tick() {
 class background_init : public initquit {
 public:
     void on_init() override { g_background_timer = fb2k::registerTimer(background_every, background_tick); }
-    void on_quit() override {
-        g_background_timer.release();
-        g_round.remove_all();
-    }
+    void on_quit() override {}
 };
 FB2K_SERVICE_FACTORY(background_init);
 
 } // namespace
+
+void reset_lastfm_jobs() {
+    std::lock_guard lock(lf_account.gate);
+    forgotten.clear();
+    the_updater().clear(true);
+    subscription_blocked = false;
+    g_round.remove_all();
+    g_round_next = 0;
+    g_next_round_at = 0;
+}
+
+void stop_lastfm() {
+    g_background_timer.release();
+    g_round.remove_all();
+    the_updater().stop();
+}
 
 void lastfm_stop_updates() {
     const size_t n = the_updater().clear();
@@ -634,6 +714,7 @@ bool download_lastfm_loved(std::vector<upc::lastfm_row>& out) {
                               title);
         return false;
     }
+    const auto generation = lf_account.generation.load();
     struct fetched {
         std::vector<upc::lastfm_row> rows;
         std::string error;
@@ -641,7 +722,7 @@ bool download_lastfm_loved(std::vector<upc::lastfm_row>& out) {
     auto result = std::make_shared<fetched>();
     auto task = threaded_process_callback_lambda::create([=](threaded_process_status& status, abort_callback& abort) {
         try {
-            int pages = 0;
+            int pages = 0, total = 0;
             for (int page = 1;; ++page) {
                 abort.check();
                 status.set_item(PFC_string_formatter() << "Page " << page << (pages ? " of " : "") << (pages ? pages : 0)
@@ -657,10 +738,17 @@ bool download_lastfm_loved(std::vector<upc::lastfm_row>& out) {
                     result->error = error;
                     return;
                 }
-                pages = p.pages;
+                if (page == 1) { pages = p.pages; total = p.total; }
+                if (pages != p.pages || total != p.total || (page < pages && p.items.empty())) {
+                    result->error = "Loved tracks changed during download. Try again.";
+                    return;
+                }
                 result->rows.insert(result->rows.end(), p.items.begin(), p.items.end());
                 status.set_progress(static_cast<t_size>(page), static_cast<t_size>(pages));
-                if (page >= pages) return;
+                if (page >= pages) {
+                    if (total && result->rows.size() != size_t(total)) result->error = "Incomplete loved track list";
+                    return;
+                }
                 abort.sleep(0.25);
             }
         } catch (const exception_aborted&) {
@@ -677,6 +765,7 @@ bool download_lastfm_loved(std::vector<upc::lastfm_row>& out) {
                               title);
         return false;
     }
+    if (generation != lf_account.generation) return false;
     out = std::move(result->rows);
     return true;
 }

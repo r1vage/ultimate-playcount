@@ -1,5 +1,8 @@
 #include "stdafx.h"
 
+#include <algorithm>
+#include <charconv>
+#include <deque>
 #include <chrono>
 #include <ctime>
 #include <filesystem>
@@ -34,16 +37,28 @@ titleformat_object::ptr compile(const char* pattern) {
     return obj;
 }
 
-// The key pattern in use since startup (a changed setting applies after restart).
-const pfc::string8& active_key_pattern() {
-    static const pfc::string8 pattern =
-        cfg::ignore_case.get() ? pfc::string8(PFC_string_formatter() << "$lower(" << cfg::key.get() << ")") : cfg::key.get();
-    return pattern;
+static std::mutex script_lock;
+static titleformat_object::ptr active_script;
+static std::string requested_pattern;
+
+std::string effective_pattern(const std::string& key, bool lower) {
+    return lower ? "$lower(" + key + ")" : key;
 }
 
-const titleformat_object::ptr& key_script() {
-    static const auto script = compile(active_key_pattern());
-    return script;
+bool valid_pattern(const std::string& key, bool lower) {
+    titleformat_object::ptr test;
+    return key.find_first_not_of(" \t\r\n") != std::string::npos &&
+           titleformat_compiler::get()->compile(test, effective_pattern(key, lower).c_str());
+}
+
+titleformat_object::ptr key_script() {
+    std::lock_guard lock(script_lock);
+    return active_script;
+}
+
+void use_script(titleformat_object::ptr script) {
+    std::lock_guard lock(script_lock);
+    active_script = script;
 }
 
 int64_t unix_now() { return static_cast<int64_t>(std::time(nullptr)); }
@@ -56,9 +71,13 @@ bool is_ignored(const metadb_handle_ptr& track) {
 bool key_of(const metadb_handle_ptr& track, const metadb_v2::rec_t& rec, std::string& out) {
     if (!rec.info.is_valid()) return false;
     pfc::string8 key;
-    key_script()->run_simple(track->get_location(), &rec.info->info(), key);
+    const auto script = key_script();
+    if (!script.is_valid()) return false;
+    script->run_simple(track->get_location(), &rec.info->info(), key);
     out = key.c_str();
-    return true;
+    if (out.find_first_not_of(" \t\r\n") != std::string::npos) return true;
+    out.clear();
+    return false;
 }
 
 bool key_of(const metadb_handle_ptr& track, std::string& out) { return key_of(track, track->query_v2_(), out); }
@@ -155,6 +174,47 @@ pfc::string8 backup_as(const char* kind) {
 
 pfc::string8 make_backup(const char* reason) { return backup_as(PFC_string_formatter() << "before-" << reason); }
 
+service_account lb_account, lf_account;
+
+bool service_account::select(const std::string& name) {
+    const bool lb = this == &lb_account;
+    try {
+        if (!g_store.is_open()) return false;
+        const auto old = g_store.get_meta(lb ? "lb_user" : "lf_user");
+        const bool changed = !name.empty() && old != name;
+        bool clear = false;
+        // No recorded owner (a database from before 0.30.0): its data belongs to the configured user.
+        if (changed && !old.empty()) {
+            pfc::string_formatter msg;
+            msg << (lb ? "ListenBrainz" : "Last.fm") << " account: " << name.c_str() << "\n\n";
+            if (lb) msg << "Pending feedback actions: " << g_store.pending_loves().size() << "\n\n";
+            msg << "Back up and clear the cached history and pending actions for " << old.c_str()
+                << " before switching? Local plays, ratings and marks stay intact.";
+            if (uMessageBox(core_api::get_main_window(), msg, "Switch account",
+                            MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES) return false;
+            clear = true;
+        }
+        {
+            std::lock_guard lock(gate);
+            if (clear) make_backup(lb ? "lb-account" : "lf-account");
+            if (changed) g_store.bind_account(lb, name, clear);
+            if (lb && changed) {
+                cfg::listenbrainz_checked = 0;
+                cfg::listenbrainz_gap = 0;
+            }
+            user = name;
+            ++generation;
+        }
+        if (lb) reset_listenbrainz_jobs();
+        else reset_lastfm_jobs();
+        if (clear && library_manager_v4::get()->is_initialized()) metadb_io::get()->dispatch_refresh(known_tracks());
+        return true;
+    } catch (const std::exception& e) {
+        popup_message::g_complain("Ultimate Playcount: could not activate the account", e);
+        return false;
+    }
+}
+
 } // namespace upc_fb
 
 namespace {
@@ -164,24 +224,27 @@ using namespace upc_fb;
 // Applies `change` to the records of all given tracks (deduplicated by key) and refreshes their display.
 // `known_key`: the key worked out earlier, used when foobar2000 has no tag info for the track right now.
 template <typename F>
-void update_records(metadb_handle_list_cref tracks, F change, const std::string& known_key = {},
-                    bool log_play = false, bool log_skip = false) {
-    if (!g_store.is_open()) return;
+bool update_records(metadb_handle_list_cref tracks, F change, const std::string& known_key = {},
+                    bool log_play = false, bool log_skip = false, int64_t event_time = 0,
+                    metadb_handle_list* eligible = nullptr) {
+    if (!g_store.is_open()) return false;
     std::set<std::string> seen;
     std::vector<std::pair<std::string, upc::record>> batch;
     std::vector<std::pair<std::string, int64_t>> plays, skips;
-    const auto now = unix_now();
+    const auto now = event_time ? event_time : unix_now();
     for (const auto& track : tracks) {
         if (is_ignored(track)) continue;
         std::string key;
-        const bool has_info = key_of(track, key);
+        const auto info = track->query_v2_();
+        const bool has_info = key_of(track, info, key);
         if (!has_info) {
-            if (known_key.empty()) {
-                FB2K_console_formatter() << log_prefix << "Not saved, no tag info available right now: " << track;
+            if (known_key.empty() || info.info.is_valid()) {
+                FB2K_console_formatter() << log_prefix << "Not saved, no usable record key: " << track;
                 continue;
             }
             key = known_key;
         }
+        if (eligible) eligible->add_item(track);
         if (!seen.insert(key).second) continue;
         auto rec = g_store.get(key).value_or(upc::record{});
         if (!rec.added) rec.added = now;
@@ -191,9 +254,10 @@ void update_records(metadb_handle_list_cref tracks, F change, const std::string&
         if (log_skip) skips.emplace_back(key, now);
         batch.emplace_back(std::move(key), std::move(rec));
     }
-    if (batch.empty()) return;
+    if (batch.empty()) return false;
+    bool committed = false;
     try {
-        g_store.put_many(batch, {}, {}, plays, skips);
+        g_store.put_many(batch, {}, {}, plays, skips, {}, {}, {}, &committed);
     } catch (const std::exception& e) {
         FB2K_console_formatter() << log_prefix << "Could not save: " << e.what();
         static bool told = false; // once per session, so a stuck database doesn't nag on every play
@@ -203,10 +267,11 @@ void update_records(metadb_handle_list_cref tracks, F change, const std::string&
                                       "is fixed; details in the console)",
                                       e);
         }
-        return;
+        return committed;
     }
     // shortcut: refreshes only these handles; other tracks sharing a key update on their next refresh.
     metadb_io::get()->dispatch_refresh(tracks);
+    return true;
 }
 
 // ---- Database lifetime ----
@@ -218,13 +283,25 @@ public:
         const auto path = filesystem::g_get_native_path(core_api::pathInProfile("ultimate_playcount.db"));
         try {
             g_store.open(path.c_str());
+            requested_pattern = effective_pattern(cfg::key.get().c_str(), cfg::ignore_case.get());
+            const auto stored = g_store.get_meta("key_pattern");
+            const auto& pattern = stored.empty() ? requested_pattern : stored;
+            titleformat_object::ptr script;
+            if ((stored.empty() && !valid_pattern(cfg::key.get().c_str(), cfg::ignore_case.get())) ||
+                pattern.find_first_not_of(" \t\r\n") == std::string::npos ||
+                !titleformat_compiler::get()->compile(script, pattern.c_str()))
+                throw std::runtime_error("Invalid record key. Restore the last valid pattern or database backup.");
+            use_script(script);
+            if (stored.empty()) g_store.set_meta("key_pattern", pattern);
         } catch (const std::exception& e) {
+            g_store.close();
             // Not counting silently would lose plays: make it visible.
             FB2K_console_formatter() << log_prefix << "Database not available, nothing will be counted: " << e.what();
             popup_message::g_complain("Ultimate Playcount: database not available", e);
             return;
         }
-        tidy_old_backups();
+        try { tidy_old_backups(); }
+        catch (const std::exception& e) { FB2K_console_formatter() << log_prefix << e.what(); }
         auto_backup();
     }
 
@@ -258,7 +335,22 @@ FB2K_SERVICE_FACTORY(init_stage_impl);
 
 class initquit_impl : public initquit {
 public:
-    void on_quit() override { g_store.close(); }
+    void on_init() override {
+        if (!g_store.is_open()) return;
+        // A sign-in from before 0.30.0 recorded no user: it was made for the configured one.
+        if (cfg::lastfm_session_user.get().is_empty() && !cfg::lastfm_session.get().is_empty())
+            cfg::lastfm_session_user = cfg::lastfm_user.get();
+        else if (cfg::lastfm_session_user.get() != cfg::lastfm_user.get())
+            cfg::lastfm_session = "";
+        lf_account.select(cfg::lastfm_user.get().c_str());
+        lb_account.select(cfg::listenbrainz_user.get().c_str());
+    }
+    void on_quit() override {
+        stop_lastfm();
+        stop_listenbrainz();
+        g_store.close();
+        use_script({});
+    }
 };
 FB2K_SERVICE_FACTORY(initquit_impl);
 
@@ -267,7 +359,7 @@ FB2K_SERVICE_FACTORY(initquit_impl);
 class playback_hook : public play_callback_static {
 public:
     unsigned get_flags() override {
-        // edited / dynamic_info_track / starting / pause are only logged (event diagnostics), never counted.
+        // edited / dynamic_info_track / starting are only logged (event diagnostics), never counted.
         // Plain dynamic_info isn't subscribed: it's the live bitrate, sent about once a second, and only noise.
         return flag_on_playback_new_track | flag_on_playback_stop | flag_on_playback_seek | flag_on_playback_time |
                flag_on_playback_starting | flag_on_playback_pause | flag_on_playback_edited |
@@ -280,13 +372,15 @@ public:
             FB2K_console_formatter() << log_prefix << "Event: new_track at " << pfc::format_float(position, 0, 1) << " s, "
                     << (track == m_track ? "SAME file as before" : "different file") << ": " << track;
         if (m_counter.reannounced(track == m_track, position)) {
+            m_switch = false;
             if (debug())
                 FB2K_console_formatter() << log_prefix << "Same track announced again at "
                                          << pfc::format_float(position, 0, 1) << " s: keeping the count ("
                                          << pfc::format_float(m_counter.listened(), 0, 1) << " s listened)";
             return;
         }
-        end_track("next track", true);
+        end_track("next track", true, m_switch ? reason::stopped : reason::transition);
+        m_switch = false;
         begin_track(track);
     }
     void on_playback_stop(play_control::t_stop_reason reason) override {
@@ -295,13 +389,16 @@ public:
             FB2K_console_formatter() << log_prefix << "Event: stop, reason "
                     << (static_cast<unsigned>(reason) < std::size(names) ? names[reason] : "other");
         }
-        if (!upc::play_counter::stop_ends_track(reason == play_control::stop_reason_starting_another)) return;
+        if (!upc::play_counter::stop_ends_track(reason == play_control::stop_reason_starting_another)) {
+            return;
+        }
         end_track(reason == play_control::stop_reason_eof ? "end of playlist" : "stopped",
-                  reason == play_control::stop_reason_user);
+                  reason == play_control::stop_reason_user, reason == play_control::stop_reason_eof
+                      ? upc::play_counter::end_reason::eof : upc::play_counter::end_reason::stopped);
     }
     void on_playback_seek(double time) override {
         if (log_events()) FB2K_console_formatter() << log_prefix << "Event: seek to " << pfc::format_float(time, 0, 1) << " s";
-        m_counter.on_seek(time);
+        m_counter.on_seek(time, clock_now());
     }
     void on_playback_time(double time) override {
         const bool reached = m_counter.on_time(time, clock_now());
@@ -310,12 +407,15 @@ public:
                                      << " s since the last update (foobar2000 was busy); counted, listened "
                                      << pfc::format_float(m_counter.listened(), 0, 1) << " s";
         if (reached) log_play();
+        else retry_plays(false);
     }
 
     void on_playback_starting(play_control::t_track_command command, bool paused) override {
+        m_switch = command != play_control::track_command_default;
         if (log_events()) FB2K_console_formatter() << log_prefix << "Event: starting, command " << (unsigned)command << (paused ? ", paused" : "");
     }
     void on_playback_pause(bool state) override {
+        m_counter.on_pause(state, clock_now());
         if (log_events()) FB2K_console_formatter() << log_prefix << "Event: " << (state ? "pause" : "unpause");
     }
     void on_playback_edited(metadb_handle_ptr track) override {
@@ -363,9 +463,11 @@ private:
 
     // `by_user`: the track was left because of something the user did (stop, another track), not the end of the
     // playlist or foobar2000 closing.
-    void end_track(const char* why, bool by_user) {
+    using reason = upc::play_counter::end_reason;
+    void end_track(const char* why, bool by_user, reason how) {
+        retry_plays(true);
         if (!m_counter.active()) return;
-        if (m_counter.finish()) log_play();
+        if (m_counter.finish(how)) log_play();
         if (debug() && !m_counter.logged())
             FB2K_console_formatter() << log_prefix << "Not logged (" << why << "): listened "
                                      << pfc::format_float(m_counter.listened(), 0, 1) << " of "
@@ -386,18 +488,46 @@ private:
     }
 
     void log_play() {
-        if (debug())
-            FB2K_console_formatter() << log_prefix << "Logged: listened "
-                                     << pfc::format_float(m_counter.listened(), 0, 1) << " s >= threshold "
-                                     << pfc::format_float(m_counter.threshold(), 0, 1) << " s: " << m_track;
-        else if (brief()) FB2K_console_formatter() << log_prefix << "Played: " << m_track;
-        update_records(pfc::list_single_ref_t<metadb_handle_ptr>(m_track), [](upc::record& r, int64_t now) {
-            ++r.playcount;
-            r.last_played = now;
-            if (!r.first_played) r.first_played = now;
-        }, m_key, true);
+        m_pending.push_back({m_track, m_key, unix_now()});
+        retry_plays(true);
     }
 
+    void retry_plays(bool now) {
+        if (m_pending.empty() || m_saving || (!now && clock_now() < m_retry)) return;
+        m_saving = true;
+        for (size_t attempts = m_pending.size(); attempts; --attempts) {
+            const auto& p = m_pending.front();
+            const auto info = p.track->query_v2_();
+            std::string key;
+            if (info.info.is_valid() ? !key_of(p.track, info, key) : p.key.empty()) {
+                if (now) FB2K_console_formatter() << log_prefix << "Waiting for a usable record key: " << p.track;
+                m_pending.push_back(p);
+                m_pending.pop_front();
+                m_retry = clock_now() + 5;
+                continue;
+            }
+            if (is_ignored(p.track)) {
+                m_pending.pop_front();
+                continue;
+            }
+            if (!update_records(pfc::list_single_ref_t<metadb_handle_ptr>(p.track), [](upc::record& r, int64_t at) {
+                    ++r.playcount;
+                    r.last_played = (std::max)(r.last_played, at);
+                    r.first_played = upc::earliest(r.first_played, at);
+                }, p.key, true, false, p.at)) {
+                m_retry = clock_now() + 5;
+                break;
+            }
+            if (debug() || brief()) FB2K_console_formatter() << log_prefix << "Played: " << p.track;
+            m_pending.pop_front();
+        }
+        m_saving = false;
+    }
+
+    struct pending_play { metadb_handle_ptr track; std::string key; int64_t at; };
+    std::deque<pending_play> m_pending;
+    double m_retry = 0;
+    bool m_saving = false, m_switch = false;
     upc::play_counter m_counter;
     metadb_handle_ptr m_track;
     std::string m_key; // record key of m_track, from when it started
@@ -408,41 +538,36 @@ FB2K_SERVICE_FACTORY(playback_hook);
 
 constexpr char meta_key_pattern[] = "key_pattern";
 
-void check_key_pattern() {
-    if (!g_store.is_open()) return;
-    const std::string current = active_key_pattern().c_str();
-    std::string stored;
-    try {
-        stored = g_store.get_meta(meta_key_pattern);
-        if (stored == current) return;
-        if (stored.empty() || g_store.size() == 0) { // first run of this version: nothing to move
-            g_store.set_meta(meta_key_pattern, current);
-            return;
-        }
-    } catch (const std::exception& e) {
-        FB2K_console_formatter() << log_prefix << "Could not check the key pattern: " << e.what();
-        return;
-    }
-
-    const auto old_script = compile(stored.c_str());
+bool check_key_pattern() {
+    if (!g_store.is_open()) return false;
+    const auto stored = g_store.get_meta(meta_key_pattern);
+    const auto& current = requested_pattern;
+    if (current == stored) return true;
+    titleformat_object::ptr proposed;
+    if (!valid_pattern(cfg::key.get().c_str(), cfg::ignore_case.get()) ||
+        !titleformat_compiler::get()->compile(proposed, current.c_str()))
+        throw std::runtime_error("Invalid record key. The previous key remains active.");
     const auto tracks = known_tracks();
     std::vector<std::pair<std::string, std::string>> moves;
+    const auto revision = g_store.revision();
     for (const auto& track : tracks) {
         const auto rec = track->query_v2_();
-        std::string now_key;
-        if (!key_of(track, rec, now_key)) continue;
-        pfc::string8 old_key;
-        old_script->run_simple(track->get_location(), &rec.info->info(), old_key);
-        moves.emplace_back(old_key.c_str(), std::move(now_key));
+        std::string old_key;
+        if (!rec.info.is_valid()) continue;
+        if (!key_of(track, rec, old_key)) throw std::runtime_error("An existing key is empty. Review track tags first.");
+        pfc::string8 next;
+        proposed->run_simple(track->get_location(), &rec.info->info(), next);
+        if (std::string(next.c_str()).find_first_not_of(" \t\r\n") == std::string::npos)
+            throw std::runtime_error("The proposed record key is empty for a track. The previous key remains active.");
+        moves.emplace_back(std::move(old_key), next.c_str());
     }
     const auto changes = upc::rekey(g_store.all(), moves);
+    if (moves.empty() && g_store.size())
+        throw std::runtime_error("No tracks available for the key change. The previous pattern remains active.");
     if (changes.puts.empty() && changes.removes.empty()) {
-        try {
-            g_store.set_meta(meta_key_pattern, current);
-        } catch (const std::exception& e) {
-            FB2K_console_formatter() << log_prefix << "Could not save the key pattern: " << e.what();
-        }
-        return;
+        g_store.put_many({}, {}, {}, {}, {}, revision, current);
+        use_script(proposed);
+        return true;
     }
 
     // Only the case setting changed: say so instead of showing two near-identical patterns.
@@ -463,36 +588,46 @@ void check_key_pattern() {
         << " in Preferences > Tools > Ultimate Playcount > Records and fields.)";
     if (uMessageBox(core_api::get_main_window(), msg, "Ultimate Playcount: key pattern changed",
                     MB_YESNO | MB_ICONQUESTION) != IDYES)
-        return;
-    try {
-        const auto backup = make_backup("rekey");
-        g_store.put_many(changes.puts, changes.removes, moves);
-        g_store.set_meta(meta_key_pattern, current);
-        FB2K_console_formatter() << log_prefix << "Moved data to the new key pattern. Backup: " << backup;
-    } catch (const std::exception& e) {
-        popup_message::g_complain("Ultimate Playcount: moving data failed, nothing was changed", e);
-        return;
-    }
+        return false;
+    const auto backup = make_backup("rekey");
+    g_store.put_many(changes.puts, changes.removes, moves, {}, {}, revision, current);
+    use_script(proposed);
+    FB2K_console_formatter() << log_prefix << "Moved data to the new key pattern. Backup: " << backup;
     metadb_io::get()->dispatch_refresh(tracks);
+    return true;
 }
 
 // ---- Tag edits: move the data along ----
 
-class edit_hook : public metadb_io_edit_callback {
+class edit_hook : public metadb_io_edit_callback_v2 {
 public:
+    void on_edited_v2(metadb_handle_list_cref items, t_infosref, t_infosref after, t_infosref previous) override {
+        on_edited(items, previous, after);
+    }
     void on_edited(metadb_handle_list_cref items, t_infosref before, t_infosref after) override {
         if (!g_store.is_open() || !cfg::follow_edits.get()) return;
         std::vector<std::pair<std::string, std::string>> moves;
+        const auto script = key_script();
+        if (!script.is_valid()) return;
+        const auto revision = g_store.revision();
         std::set<std::string> leaving; // old keys that have a record and change
         std::map<std::string, metadb_handle_ptr> track_of; // new key -> edited track, for the label
         std::set<const metadb_handle*> edited;
         for (size_t i = 0, n = items.get_count(); i < n; ++i) {
             if (!before[i] || !after[i]) continue;
             pfc::string8 from, to;
-            key_script()->run_simple(items[i]->get_location(), before[i], from);
-            key_script()->run_simple(items[i]->get_location(), after[i], to);
+            script->run_simple(items[i]->get_location(), before[i], from);
+            script->run_simple(items[i]->get_location(), after[i], to);
+            if (from == to) {
+                moves.emplace_back(from.c_str(), from.c_str());
+                continue;
+            }
+            if (!g_store.get(from.c_str())) continue;
+            if (std::string(to.c_str()).find_first_not_of(" \t\r\n") == std::string::npos) {
+                FB2K_console_formatter() << log_prefix << "Empty edited key. Original records kept.";
+                return;
+            }
             edited.insert(items[i].get_ptr());
-            if (from == to || !g_store.get(from.c_str())) continue;
             leaving.insert(from.c_str());
             track_of.emplace(to.c_str(), items[i]);
             moves.emplace_back(from.c_str(), to.c_str());
@@ -517,7 +652,7 @@ public:
         for (auto& [key, rec] : changes.puts)
             if (auto it = track_of.find(key); it != track_of.end()) set_label(rec, it->second);
         try {
-            g_store.put_many(changes.puts, changes.removes, moves);
+            g_store.put_many(changes.puts, changes.removes, moves, {}, {}, revision);
         } catch (const std::exception& e) {
             FB2K_console_formatter() << log_prefix << "Could not move data to the edited tags: " << e.what();
             return;
@@ -532,8 +667,11 @@ FB2K_SERVICE_FACTORY(edit_hook);
 class library_hook : public library_callback_v2 {
 public:
     void on_library_initialized() override {
-        check_key_pattern();
-        run_auto_clean();
+        try {
+            if (check_key_pattern()) run_auto_clean();
+        } catch (const std::exception& e) {
+            popup_message::g_complain("Ultimate Playcount: startup maintenance stopped", e);
+        }
     }
     void on_items_modified_v2(metadb_handle_list_cref, metadb_io_callback_v2_data&) override {}
 
@@ -914,10 +1052,12 @@ public:
     void context_command(unsigned pos, metadb_handle_list_cref tracks, const GUID&) override {
         const unsigned i = shown[pos];
         const int score = i == love || i == love_here ? 1 : i == hate || i == hate_here ? -1 : 0;
-        update_records(tracks, [score](upc::record& r, int64_t) { r.loved = score; });
+        metadb_handle_list eligible;
+        if (!update_records(tracks, [score](upc::record& r, int64_t) { r.loved = score; },
+                            {}, false, false, 0, &eligible)) return;
         if (!here_only(i)) {
-            listenbrainz_love(tracks, score);
-            lastfm_love(tracks, score == 1);
+            listenbrainz_love(eligible, score);
+            lastfm_love(eligible, score == 1);
         }
     }
 };
@@ -1076,7 +1216,7 @@ public:
     // `combine`: how the plugin's record lands on ours (the existing record, or an empty one carrying the label).
     explicit import_plan(upc::record (*combine)(upc::record, const upc::record&)) : m_combine(combine) {}
 
-    // Several files can land on one key: the one with the most plays is used, never a mix.
+    // Choose local and Last.fm histories independently for a shared key.
     // `times`: the plugin's dated local plays (Unix seconds) for the play history.
     // `lastfm`: the plugin's Last.fm numbers, stored only for tracks that have none yet.
     void add(const metadb_handle_ptr& track, const upc::record& imported, const std::vector<int64_t>& times = {},
@@ -1093,12 +1233,13 @@ public:
         if (fresh) {
             p.base = g_store.get(key).value_or(upc::record{});
             set_label(p.base, track);
-        } else if (imported.playcount + times.size() <= p.imported.playcount + p.times.size()) {
+        }
+        if (lastfm && (!p.lastfm || lastfm->times.size() > p.lastfm->times.size())) p.lastfm = lastfm;
+        if (!fresh && imported.playcount + times.size() <= p.imported.playcount + p.times.size()) {
             return;
         }
         p.imported = imported;
         p.times = times;
-        p.lastfm = lastfm;
     }
 
     // Shows what would change and `rules` (what the import does), asks, backs up, writes.
@@ -1132,13 +1273,16 @@ public:
         msg << found << "\n\nMatched to tracks: " << m_matched << " files\nNo tag info / not counted: " << m_unmatched
             << " files\n\nNew records: " << fresh << "\nUpdated records: " << changed
             << "\nAlready up to date: " << unchanged;
+        if (m_matched > m_pending.size())
+            msg << "\nFiles sharing a record key: " << m_matched - m_pending.size()
+                << " extra files. The largest history from each source wins.";
         if (!new_plays.empty()) msg << "\nPlays with a date to add to the history: " << new_plays.size();
         if (!lastfm.empty()) msg << "\nTracks getting Last.fm numbers: " << lastfm.size();
         if (batch.empty()) {
             popup_message::g_show(msg << "\n\nNothing to import.", title);
             return;
         }
-        msg << "\n\n" << rules << " Importing again changes nothing.\n\nA backup of your Ultimate Playcount database "
+        msg << "\n\n" << rules << "\n\nA backup of your Ultimate Playcount database "
                "is made first. Import now?";
         if (uMessageBox(core_api::get_main_window(), msg, title, MB_YESNO | MB_ICONQUESTION) != IDYES) return;
 
@@ -1150,8 +1294,7 @@ public:
             return;
         }
         try {
-            g_store.put_many(batch, {}, {}, new_plays);
-            if (!lastfm.empty()) g_store.put_lastfm_tracks(lastfm);
+            g_store.put_many(batch, {}, {}, new_plays, {}, m_revision, {}, lastfm);
         } catch (const std::exception& e) {
             popup_message::g_complain(PFC_string_formatter() << "Ultimate Playcount: import failed. The backup made "
                                                                 "before it: " << backup, e);
@@ -1163,6 +1306,7 @@ public:
     }
 
 private:
+    const uint64_t m_revision = g_store.revision();
     struct pending {
         upc::record base, imported;
         std::vector<int64_t> times;
@@ -1178,7 +1322,7 @@ private:
 constexpr char replace_rules[] =
     "Each track's play count and first / last played dates are replaced with this plugin's: the last import wins, "
     "nothing is added up or compared. Its added date, rating and loved mark are taken when it has one (an empty one "
-    "doesn't clear yours). The play history and the Last.fm numbers aren't touched.";
+    "doesn't clear yours). History and Last.fm stay separate. Repeating this import can replace plays logged since the last import.";
 
 void import_playcount2003() {
     upc::pc2003_data data;
@@ -1195,49 +1339,84 @@ void import_playcount2003() {
     plan.confirm_and_apply("Playcount 2003",
                            PFC_string_formatter() << "Playcount 2003 has " << data.records << " records ("
                                                   << data.orphans << " no longer belong to any file and are skipped), "
-                                                  << data.rows.size() << " files.",
+                                                  << data.rows.size() << " files. Skipped invalid rows: " << data.invalid
+                                                  << ". Ratings above five left unchanged: " << data.unsupported_ratings
+                                                  << ". No rating scale conversion is assumed.",
                            replace_rules);
 }
 
-void import_foo_playcount() {
-    if (cfg::legacy_names.get()) {
-        popup_message::g_show("Turn off \"Also provide foo_playcount fields\" in Preferences > Tools > Ultimate "
-                              "Playcount and restart first; otherwise the import would read our own values.",
-                              "Import from foo_playcount");
-        return;
+bool import_source(const char* dll, std::initializer_list<const char*> names) {
+    for (const auto& name : fields().names)
+        if (std::any_of(names.begin(), names.end(), [&](const char* alias) { return !_stricmp(name.c_str(), alias); })) {
+            popup_message::g_show("Disable the matching field aliases or change the prefix and restart before importing.",
+                                  "Ultimate Playcount");
+            return false;
+        }
+    componentversion::ptr component;
+    service_enum_t<componentversion> components;
+    while (components.next(component)) {
+        pfc::string8 file;
+        component->get_file_name(file);
+        if (!_stricmp(file.c_str(), dll)) return true;
     }
+    popup_message::g_show(PFC_string_formatter() << "Install and enable " << dll << " before importing.",
+                          "Ultimate Playcount");
+    return false;
+}
+
+void import_foo_playcount() {
+    if (!import_source("foo_playcount.dll", {"play_count", "first_played", "last_played", "added", "rating"})) return;
     // foo_playcount's storage isn't documented: read its fields while it is installed.
     const auto tracks = known_tracks();
 
     const auto script = compile("[%play_count%]|[%first_played%]|[%last_played%]|[%added%]|[%rating%]");
     import_plan plan(upc::replace_stats);
-    size_t with_data = 0;
+    size_t with_data = 0, skipped = 0;
     pfc::string8 text;
     for (const auto& track : tracks) {
+        const auto info = track->query_v2_().info;
+        if (!info.is_valid()) continue;
         track->format_title(nullptr, text, script, nullptr);
         pfc::list_t<pfc::string8> parts;
         pfc::splitStringByChar(parts, text, '|');
         if (parts.get_count() != 5) continue;
+        // Generic title-format fields can fall back to tags when a provider has no value.
+        const auto& tags = info->info();
+        if (tags.meta_exists("play_count") || tags.meta_exists("first_played") || tags.meta_exists("last_played")) {
+            ++skipped;
+            continue;
+        }
         upc::record r;
-        r.playcount = static_cast<uint32_t>(strtoul(parts[0], nullptr, 10));
+        const char* start = parts[0].c_str();
+        const auto end = start + parts[0].length();
+        const auto parsed = std::from_chars(start, end, r.playcount);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) {
+            if (!parts[3].is_empty() || !parts[4].is_empty()) ++skipped;
+            continue;
+        }
         r.first_played = upc::parse_local_datetime(parts[1].c_str());
         r.last_played = upc::parse_local_datetime(parts[2].c_str());
-        r.added = upc::parse_local_datetime(parts[3].c_str());
-        const auto rating = strtoul(parts[4], nullptr, 10);
-        r.rating = rating <= 5 ? static_cast<uint32_t>(rating) : 0;
+        if ((!parts[1].is_empty() && !r.first_played) || (!parts[2].is_empty() && !r.last_played)) {
+            ++skipped;
+            continue;
+        }
+        if (!tags.meta_exists("added")) r.added = upc::parse_local_datetime(parts[3].c_str());
+        if (!tags.meta_exists("rating") && parts[4].length() == 1 && parts[4][0] >= '1' && parts[4][0] <= '5')
+            r.rating = parts[4][0] - '0';
         if (!r.playcount && !r.first_played && !r.last_played && !r.added && !r.rating) continue;
         ++with_data;
         plan.add(track, r);
     }
     if (!with_data) {
-        popup_message::g_show("No foo_playcount data found in the library or playlists. foo_playcount must be "
-                              "installed and enabled for the import.",
+        popup_message::g_show("No unambiguous foo_playcount data with a numeric play count was found. "
+                              "Check for conflicting file tags.",
                               "Import from foo_playcount");
         return;
     }
     plan.confirm_and_apply("foo_playcount", PFC_string_formatter() << "foo_playcount has data for " << with_data
                                                                    << " of " << tracks.get_count()
-                                                                   << " library and playlist tracks.",
+                                                                   << " library and playlist tracks. Skipped ambiguous or invalid rows: "
+                                                                   << skipped << ". Fields with conflicting file tags are ignored.",
                         replace_rules);
 }
 
@@ -1306,12 +1485,7 @@ void export_foo_playcount() {
 }
 
 void import_enhanced_stats() {
-    if (cfg::enhanced_names.get()) {
-        popup_message::g_show("Turn off \"Also provide Enhanced Playback Statistics fields\" in Preferences > Tools > "
-                              "Ultimate Playcount and restart first; otherwise the import would read our own values.",
-                              "Import from Enhanced Playback Statistics");
-        return;
-    }
+    if (!import_source("foo_enhanced_playcount.dll", {"played_times_js", "lastfm_played_times_js"})) return;
     // Its storage isn't documented: read its fields while it is installed. Its Last.fm plays and its local ones stay
     // apart here too: the first go to the Last.fm numbers, the second to the play history. No count or date changes.
     const auto tracks = known_tracks();
@@ -1320,6 +1494,9 @@ void import_enhanced_stats() {
     size_t with_data = 0, plays = 0, scrobbles = 0;
     pfc::string8 text;
     for (const auto& track : tracks) {
+        const auto info = track->query_v2_().info;
+        if (!info.is_valid() || info->info().meta_exists("played_times_js") ||
+            info->info().meta_exists("lastfm_played_times_js")) continue;
         track->format_title(nullptr, text, local_script, nullptr);
         const auto times = upc::parse_played_times_ms(text.c_str());
         track->format_title(nullptr, text, lastfm_script, nullptr);
@@ -1363,8 +1540,13 @@ void import_loved(bool listenbrainz) {
         return;
     }
     std::set<std::string> keys, mbids;
+    std::map<std::string, std::set<std::string>> ids;
     for (const auto& r : loved) {
-        if (!r.artist.empty() && !r.track.empty()) keys.insert(upc::match_key(r.artist, r.track));
+        if (!r.artist.empty() && !r.track.empty()) {
+            const auto key = upc::match_key(r.artist, r.track);
+            keys.insert(key);
+            if (listenbrainz && !r.mbid.empty()) ids[key].insert(r.mbid);
+        }
         if (listenbrainz && !r.mbid.empty()) mbids.insert(r.mbid);
     }
     import_plan plan(upc::merge);
@@ -1375,8 +1557,18 @@ void import_loved(bool listenbrainz) {
             std::vector<std::string> mkeys;
             std::string mbid;
             if (listen_keys(track->query_v2_(), mkeys, mbid)) {
-                hit = mbids.count(mbid) > 0;
-                for (const auto& k : mkeys) hit = hit || keys.count(k) > 0;
+                if (mbid.empty()) {
+                    auto id = g_store.listen_mbid(mkeys);
+                    if (!id) continue;
+                    mbid = *id;
+                }
+                std::set<std::string> candidates;
+                bool named = false;
+                for (const auto& k : mkeys) {
+                    if (auto it = ids.find(k); it != ids.end()) candidates.insert(it->second.begin(), it->second.end());
+                    named = named || keys.count(k);
+                }
+                hit = mbids.count(mbid) || (named && (candidates.empty() || (mbid.empty() && candidates.size() == 1)));
             }
         } else {
             std::string artist, name;

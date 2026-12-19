@@ -40,18 +40,21 @@ listens_page parse_listens(const std::string& json) {
                     out.error = unreadable;
                 } else {
                     sqlite3_bind_text(rows.s, 1, json.c_str(), -1, SQLITE_TRANSIENT);
-                    while (sqlite3_step(rows.s) == SQLITE_ROW) {
+                    int rc;
+                    while ((rc = sqlite3_step(rows.s)) == SQLITE_ROW) {
                         ++out.raw_count;
                         lastfm_row r;
                         r.at = sqlite3_column_int64(rows.s, 4);
-                        if (r.at <= 0) continue; // the track playing right now has no date
+                        if (r.at <= 0 || r.at >= INT64_MAX || sqlite3_column_type(rows.s, 4) != SQLITE_INTEGER) continue;
                         r.artist = text(rows.s, 0);
                         r.track = text(rows.s, 1);
                         r.album = text(rows.s, 2);
                         r.mbid = text(rows.s, 3);
-                        if (r.artist.empty() && r.track.empty()) continue;
+                        if (r.artist.empty() || r.track.empty()) continue;
                         out.items.push_back(std::move(r));
                     }
+                    // A listen without a date or a name is left out; only a broken reply fails the page.
+                    if (rc != SQLITE_DONE) out.error = unreadable;
                 }
             }
         }
@@ -80,7 +83,8 @@ feedback_page parse_feedback(const std::string& json) {
             out.error = text(head.s, 1);
             out.error_code = sqlite3_column_int(head.s, 2);
             if (out.error.empty()) out.error = "ListenBrainz error " + std::to_string(out.error_code);
-        } else if (text(head.s, 3) != "array") {
+        } else if (text(head.s, 3) != "array" || sqlite3_column_type(head.s, 4) != SQLITE_INTEGER ||
+                   sqlite3_column_int64(head.s, 4) < 0 || sqlite3_column_int64(head.s, 4) > INT32_MAX) {
             out.error = unreadable;
         } else {
             out.total = static_cast<size_t>(sqlite3_column_int64(head.s, 4));
@@ -94,7 +98,8 @@ feedback_page parse_feedback(const std::string& json) {
                 out.error = unreadable;
             } else {
                 sqlite3_bind_text(rows.s, 1, json.c_str(), -1, SQLITE_TRANSIENT);
-                while (sqlite3_step(rows.s) == SQLITE_ROW) {
+                int rc;
+                while ((rc = sqlite3_step(rows.s)) == SQLITE_ROW) {
                     ++out.raw_count;
                     lastfm_row r;
                     r.artist = text(rows.s, 0);
@@ -103,6 +108,8 @@ feedback_page parse_feedback(const std::string& json) {
                     if (r.mbid.empty() && (r.artist.empty() || r.track.empty())) continue;
                     out.items.push_back(std::move(r));
                 }
+                if (rc != SQLITE_DONE || out.raw_count != out.items.size() || out.raw_count > out.total)
+                    out.error = unreadable;
             }
         }
     }
@@ -120,17 +127,33 @@ std::string lookup_url(const std::string& artist, const std::string& title) {
            "&recording_name=" + percent_encode(title);
 }
 
-std::string parse_lookup(const std::string& json) {
+static std::string reply_value(const std::string& json, const char* sql) {
     std::string out;
     sqlite3* db = nullptr;
     if (sqlite3_open(":memory:", &db) == SQLITE_OK) {
-        statement q(db, "SELECT CASE WHEN json_valid(?1) THEN json_extract(?1,'$.recording_mbid') END");
+        statement q(db, sql);
         if (q.s) {
             sqlite3_bind_text(q.s, 1, json.c_str(), -1, SQLITE_TRANSIENT);
             if (sqlite3_step(q.s) == SQLITE_ROW) out = text(q.s, 0);
         }
     }
     sqlite3_close(db);
+    return out;
+}
+
+std::string token_owner(const std::string& json) {
+    return reply_value(json, "SELECT json_extract(?1,'$.user_name') WHERE json_valid(?1) AND "
+                             "json_type(?1,'$.valid')='true' AND json_type(?1,'$.error') IS NULL");
+}
+
+bool feedback_accepted(const std::string& json) {
+    return reply_value(json, "SELECT json_extract(?1,'$.status') WHERE json_valid(?1) AND "
+                             "json_type(?1,'$.error') IS NULL AND json_type(?1,'$.ok') IS NOT 'false'") == "ok";
+}
+
+std::string parse_lookup(const std::string& json) {
+    auto out = reply_value(json, "SELECT json_extract(?1,'$.recording_mbid') WHERE json_valid(?1) "
+                                 "AND json_type(?1,'$.error') IS NULL");
     return is_mbid(out) ? out : std::string();
 }
 

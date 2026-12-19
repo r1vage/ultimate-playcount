@@ -37,6 +37,10 @@ bool read_error(sqlite3* db, const std::string& json, int& code, std::string& me
     return true;
 }
 
+bool number(const std::string& value) {
+    return !value.empty() && value.size() <= 10 && value.find_first_not_of("0123456789") == std::string::npos;
+}
+
 // `root`: "lovedtracks" or "trackscrobbles". `artist_path`: where the artist's name sits in one track.
 track_page parse_tracks(const std::string& json, const std::string& root, const std::string& artist_path,
                         bool dated_only) {
@@ -64,34 +68,53 @@ track_page parse_tracks(const std::string& json, const std::string& root, const 
         out.error = unreadable;
         return out;
     }
+    if (!number(text(head.s, 0)) || sqlite3_column_int64(head.s, 0) > 100000 ||
+        (sqlite3_column_type(head.s, 1) != SQLITE_NULL && (!number(text(head.s, 1)) ||
+         sqlite3_column_int64(head.s, 1) > INT32_MAX))) {
+        out.error = unreadable;
+        return out;
+    }
     out.pages = (std::max)(1, sqlite3_column_int(head.s, 0));
     out.total = sqlite3_column_int(head.s, 1);
     if (sqlite3_column_type(head.s, 2) == SQLITE_NULL) {
         // no track list: fine for a user without any, anything else is not a reply we know
-        if (sqlite3_column_type(head.s, 0) == SQLITE_NULL) out.error = unreadable;
+        if (out.total || sqlite3_column_type(head.s, 1) == SQLITE_NULL) out.error = unreadable;
         return out;
     }
     // One track comes as an object, several as an array.
     const bool one = text(head.s, 2) == "object";
+    if (!one && text(head.s, 2) != "array") {
+        out.error = unreadable;
+        return out;
+    }
     const std::string source = one ? "json_array(json(json_extract(?1,'" + list + "')))" : "?1,'" + list + "'";
     statement rows(mem.db, "SELECT json_extract(value,'" + artist_path + "'), json_extract(value,'$.name'),"
-                           "json_extract(value,'$.mbid'), json_extract(value,'$.date.uts'), json_extract(value,'$.album.\"#text\"')"
+                           "json_extract(value,'$.mbid'), json_extract(value,'$.date.uts'), json_extract(value,'$.album.\"#text\"'),"
+                           "json_extract(value,'$.\"@attr\".nowplaying')"
                            " FROM json_each(" + source + ")");
     if (!rows.s) {
         out.error = unreadable;
         return out;
     }
     sqlite3_bind_text(rows.s, 1, json.c_str(), -1, SQLITE_TRANSIENT);
-    while (sqlite3_step(rows.s) == SQLITE_ROW) {
+    int rc;
+    while ((rc = sqlite3_step(rows.s)) == SQLITE_ROW) {
         lastfm_row r;
         r.at = sqlite3_column_int64(rows.s, 3);
-        if (dated_only && r.at <= 0) continue; // playing right now: no date yet
+        if (dated_only && !r.at && text(rows.s, 5) == "true") continue;
+        if ((dated_only && (r.at <= 0 || !number(text(rows.s, 3)))) || text(rows.s, 0).empty() || text(rows.s, 1).empty()) {
+            out.error = unreadable;
+            return out;
+        }
         r.artist = text(rows.s, 0);
         r.track = text(rows.s, 1);
         r.mbid = text(rows.s, 2);
         r.album = text(rows.s, 4); // scrobbles only
         out.items.push_back(std::move(r));
     }
+    if (rc != SQLITE_DONE || (out.total && out.items.empty()) ||
+        (sqlite3_column_type(head.s, 1) != SQLITE_NULL && out.items.size() > static_cast<size_t>(out.total)))
+        out.error = unreadable;
     return out;
 }
 
@@ -106,7 +129,7 @@ track_info parse_track_info(const std::string& json) {
     }
     bool valid = false;
     if (read_error(mem.db, json, out.error_code, out.error, valid)) {
-        if (out.error_code == 6) { // Last.fm doesn't know this track
+        if (out.error_code == 6) { // Last.fm doesn't know this track (or its artist)
             out.found = false;
             out.error_code = 0;
             out.error.clear();
@@ -120,11 +143,12 @@ track_info parse_track_info(const std::string& json) {
         return out;
     }
     sqlite3_bind_text(q.s, 1, json.c_str(), -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(q.s) != SQLITE_ROW || sqlite3_column_type(q.s, 0) == SQLITE_NULL) {
+    if (sqlite3_step(q.s) != SQLITE_ROW || text(q.s, 0) != "object" || !number(text(q.s, 1)) ||
+        sqlite3_column_int64(q.s, 1) > UINT32_MAX || (text(q.s, 2) != "0" && text(q.s, 2) != "1")) {
         out.error = unreadable;
         return out;
     }
-    out.playcount = static_cast<uint32_t>((std::max)(0, sqlite3_column_int(q.s, 1)));
+    out.playcount = static_cast<uint32_t>(sqlite3_column_int64(q.s, 1));
     out.loved = sqlite3_column_int(q.s, 2) != 0;
     return out;
 }
@@ -158,12 +182,16 @@ call_reply parse_call(const std::string& json, const std::string& path) {
         out.error = unreadable;
         return out;
     }
-    if (!out.error.empty() || path.empty()) return out;
-    statement q(mem.db, "SELECT json_extract(?1, ?2)");
+    if (!out.error.empty()) return out;
+    statement q(mem.db, "SELECT json_extract(?1, ?2), json_extract(?1,'$.session.name'),json_type(?1)");
     if (q.s) {
         sqlite3_bind_text(q.s, 1, json.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(q.s, 2, path.c_str(), -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(q.s) == SQLITE_ROW) out.value = text(q.s, 0);
+        sqlite3_bind_text(q.s, 2, path.empty() ? "$" : path.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(q.s) == SQLITE_ROW && text(q.s, 2) == "object") {
+            if (path.empty()) return out;
+            out.value = text(q.s, 0);
+            out.user = text(q.s, 1);
+        }
     }
     if (out.value.empty()) out.error = unreadable;
     return out;
@@ -177,7 +205,7 @@ bool is_temporary_error(int error_code) {
     return error_code == 8 || error_code == 11 || error_code == 16 || error_code == 29;
 }
 
-bool is_fatal_error(int error_code) { return error_code == 4 || error_code == 9 || error_code == 10 || error_code == 26; }
+bool is_fatal_error(int error_code) { return error_code == 4 || error_code == 9 || error_code == 10 || error_code == 26 || error_code == 33; }
 
 std::string track_info_url(const std::string& user, const std::string& api_key, const std::string& artist,
                            const std::string& track, bool autocorrect) {

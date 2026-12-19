@@ -4,14 +4,31 @@ Play counts, play dates, ratings and loved marks for foobar2000 2.x (64-bit and 
 of Playcount 2003, foo_playcount, Last.fm Playcount Sync and Enhanced Playback Statistics, and it brings in your
 numbers from Last.fm and ListenBrainz too.
 
+## Upgrading to 0.30.0
+
+0.30.0 upgrades the database the first time foobar2000 starts with it. Close foobar2000 and copy
+`ultimate_playcount.db` somewhere safe first. The upgrade also keeps a copy of the old file next to it,
+`ultimate_playcount.db-before-v4.bak` (`-before-ids.bak` for a database from an early version; a number is added
+when that name is taken). Older versions of Ultimate Playcount cannot use the upgraded file: to go back, close
+foobar2000 and put that copy back in place of `ultimate_playcount.db`.
+
+The database now remembers whose Last.fm and ListenBrainz data it holds. On the first start the user names in
+Preferences become the owners, and a Last.fm sign-in you already have keeps working. When you later enter another
+user name, you are asked first whether to back up and clear that service's stored numbers and unsent Love / Hate /
+Unlove (your own plays, ratings and marks stay). Saying No keeps the previous user.
+
+Dates that earlier versions doubled or lost when moving data to a new key cannot be repaired automatically.
+
 ## Why
 
-- **Plays are not lost.** foobar2000 sends a "time" update about once a second, but when it is busy (writing
+- **Play counting.** foobar2000 sends a "time" update about once a second, but when it is busy (writing
   tags, looking things up, drawing heavy panels) the updates come late and in bunches. Ultimate Playcount counts
   the seconds you really heard, so a late bunch of updates still counts, and a play is logged once you have
   listened long enough. By default that is half of the track. You can use a number of seconds instead, or the end of
   the track. Seeking back adds nothing, skipping ahead does not count the part you skipped, and editing tags or
-  refreshing info in the middle of a song changes nothing.
+  refreshing info in the middle of a song changes nothing. A manual stop or shutdown never earns
+  the remaining seconds. Failed writes are retried during playback in this session. Closing the player
+  while storage is unavailable can still lose an unsaved play.
 - **One component instead of several.** Play counts, dates, ratings, loved marks, a dated play history, skips,
   Last.fm and ListenBrainz numbers, and the field names of the components it replaces, all in one place.
 - **Its own file.** Everything is stored in `ultimate_playcount.db` in your profile folder, not inside
@@ -145,9 +162,11 @@ first. A backup is made, and records that end up together have their plays added
 Good to know:
 
 - Playcount 2003 records are matched through the file they point to. Records whose file foobar2000 no longer
-  knows cannot be matched. The preview counts them.
-- foo_playcount's data can only be read while foo_playcount is installed. Library and playlist tracks are
-  imported.
+  knows cannot be matched. The preview counts them. It also reports invalid rows and ratings above five.
+  Unsupported ratings leave the local star rating unchanged. No ten-star or XML scale is assumed.
+- The foo_playcount import requires its component and a numeric play count. Rows with ambiguous play count
+  or date tags are skipped. Conflicting added or rating tags are ignored. Disable overlapping field aliases
+  and restart before importing from either field provider.
 - **Going back to foo_playcount:** install it, restart foobar2000, then **Library › Ultimate Playcount › Export for
   foo_playcount...** writes your play counts, first and last played, added dates and ratings in foo_playcount's own
   XML format. Import that file with foo_playcount's command in Library › Playback Statistics. foo_playcount has to
@@ -161,12 +180,15 @@ Good to know:
 
 ## Last.fm numbers
 
-Preferences › Tools › Ultimate Playcount › **Last.fm**: your user name and a free API key (get one at
-last.fm/api/account/create). That is enough to read your public history; no password is needed.
+In Preferences › Tools › Ultimate Playcount › **Last.fm**, enter your username and
+[API key](https://www.last.fm/api/account/create), then click Apply. For personal keys the
+[key owner needs Pro for history lookups and Love](https://support.last.fm/t/api-keys-will-require-pro-from-1st-december/121030).
+On error 33 the component stops queued lookups and feedback. After restoring access, use **Update from Last.fm**
+to retry, then repeat any unsent Love or Unlove actions.
 
 To send **Love** and **Unlove** to Last.fm too, add the key's **shared secret** (shown next to the key on
 last.fm/api/accounts) and click **Sign in to Last.fm...**. Your browser opens Last.fm; click **Yes, allow access**
-and the page in foobar2000 says it is signed in. This is done once: the sign-in does not expire. Your Last.fm
+and the page in foobar2000 says it is signed in. Sign in as the user name entered above. Your Last.fm
 password never passes through foobar2000. A Love that can't be sent (no connection) is reported in the console and
 not tried again later.
 
@@ -192,7 +214,8 @@ are on by default.
 this on, a track counts only the scrobbles whose album is the track's `%album%` (upper and lower case and extra
 spaces do not matter), so a live version and the studio album keep their own counts. A track without an album tag
 still counts all its scrobbles. Numbers already stored change the next time the track is asked about; right-click ›
-**Update from Last.fm** does it at once.
+**Update from Last.fm** does it at once. When the dates can't all be downloaded (a page fails, or a track has more
+than 5,000 scrobbles), the dates already stored are kept, and with this on the stored count stays as it was too.
 
 **Console.** Lookups do not print one line each. After every 50 tracks (you can change the number on the Last.fm
 page) there is one summary line, for example:
@@ -213,7 +236,9 @@ More:
 
 Preferences › Tools › Ultimate Playcount › **ListenBrainz**: your user name. Reading listens and loved tracks needs
 nothing else. To send **Love** and **Unlove** too, add your user token from listenbrainz.org/settings (kept in
-foobar2000's settings).
+foobar2000's settings). The token owner is verified before sending any batch. Give same-name recordings
+distinct MUSICBRAINZ_TRACKID tags. Ambiguous names, failed lookups, and unconfirmed writes are left
+unresolved. For conflicting legacy actions, select the intended mark again.
 
 ListenBrainz cannot be asked about a single track. It only offers your whole list of listens (and a list of your top
 1000 tracks). So Ultimate Playcount downloads the listens and counts them per track itself. A listen belongs to a
@@ -238,14 +263,15 @@ original artist of a cover is often left out). Your listens keep the name they w
 - With **Log plays, skips and fetches (short)** on (and always after **Update from ListenBrainz**), the console shows
   each new listen with the track it counted for and that track's listens, or that no track matches it.
 - For the loved and hated tracks, the 10-minute check asks for only the newest entry of each list and the totals.
-  The whole list is read only when those changed, at startup, and once a day.
+  The whole list is read on a manual refresh, when the check changes, at startup and once a day.
 - Once a day your listen total on ListenBrainz is compared with what is stored here. When more are missing than
   before, the whole history is read again, so listens sent late are picked up.
 - **Library › Ultimate Playcount › Sync ListenBrainz history...** does the same by hand, shows how many are new, and
   adds them only after you say yes, with a backup first. **Download all ListenBrainz history...** reads the whole
   history again and makes the listens here match it: listens ListenBrainz no longer has (deleted there, or
   duplicates it dropped) are removed here too. It shows how many first, and removes none when that would be more than
-  a quarter of them.
+  a quarter of them, or when the download stopped short. A listen whose release or recording id was corrected on
+  ListenBrainz is updated here, not added twice.
 - The loved and hated tracks are stored here, so they show without a connection. A Love, Hate or Unlove made offline
   shows at once, is kept (also over a restart) and sent when ListenBrainz can be reached again.
 - The **(this computer only)** entries change the mark here and send nothing.
@@ -264,15 +290,18 @@ original artist of a cover is often left out). Your listens keep the name they w
 
 - **Tags changed:** the file is still there but its tags changed, so it has a new key. Untick a row to merge the
   old record into the current one (the plays are added up).
-- **No track:** the file is not in the library or playlists. The File column shows whether it is still on disk or
-  missing. Untick a row to remove it.
+- **No track:** the file is not in the library or playlists. The File column shows whether it is still on disk,
+  missing, or unknown (its folder can't be reached). Untick a row to remove it.
 
-Ticked rows stay as they are. Records with plays, ratings or a file still on disk start ticked. There are buttons
+Ticked rows stay as they are. **Tags changed** rows start unticked, so they are merged; the **Proposed merge into**
+column shows the track they go to. **No track** rows start ticked when they have plays, dates, skips, a rating or a
+mark, or when the file may still be there (on disk, or its folder can't be reached). There are buttons
 to keep everything with plays or ratings, keep all, or keep none. A backup is made before anything changes.
 
-You can also let old records be removed automatically (off by default): records of deleted files with no rating
-or loved mark, not played for a set number of days (365 by default). It skips files whose drive is offline, and it
-does nothing if it would remove more than a quarter of the database.
+Automatic cleanup is off by default. The inactivity threshold (365 days by default) uses the later of
+the last play and the date added. It does not measure time since deletion. Cleanup requires a confirmed
+missing file and an accessible parent folder. It keeps records with marks, ratings or skips, and skips
+the entire operation when more than a quarter of the database would be removed.
 
 ## Your data and backups
 
@@ -297,7 +326,10 @@ See [CHANGELOG.md](CHANGELOG.md) for what changed in each version.
 ## Build
 
 You need Visual Studio 2022 (or Build Tools 2022) with *Desktop development with C++* and a Windows SDK. The
-foobar2000 SDK (2026-10-01) and the SQLite 3.54.0 amalgamation are included in `sdk/` and `third_party/sqlite/`.
+foobar2000 SDK is included in `sdk/`. SQLite and WTL are not in the repository: put the
+[SQLite amalgamation](https://sqlite.org/download.html) files `sqlite3.c` and `sqlite3.h` in `third_party/sqlite/`
+and the [WTL headers](https://sourceforge.net/projects/wtl/) in `third_party/wtl/include/`. Visual Studio needs ATL
+installed too. The build script runs the core tests on both platforms before packaging.
 
 ```powershell
 scripts\build.ps1          # builds x64 and x86 Release, runs the tests on both, writes dist\foo_ultimate_playcount-<version>.fb2k-component

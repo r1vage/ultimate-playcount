@@ -37,6 +37,7 @@ struct pc2003_row {
 
 struct pc2003_data {
     std::vector<pc2003_row> rows; // one per known file
+    size_t invalid = 0, unsupported_ratings = 0;
     size_t records = 0;           // stored records in total (several files can share one)
     size_t orphans = 0;           // records no file points to: can't be matched to a track
 };

@@ -89,6 +89,9 @@ std::vector<std::string> backups_to_prune(const std::vector<std::string>& names,
             continue;
         const size_t stamp_at = n.size() - suffix.size() - stamp_len;
         if (n[stamp_at - 1] != '-' || n[stamp_at + 8] != '-') continue;
+        const auto stamp = n.substr(stamp_at, stamp_len);
+        if (stamp.substr(0, 8).find_first_not_of("0123456789") != std::string::npos ||
+            stamp.substr(9).find_first_not_of("0123456789") != std::string::npos) continue;
         by_kind[n.substr(prefix.size(), stamp_at - 1 - prefix.size())].push_back(n);
     }
     std::vector<std::string> out;

@@ -2,6 +2,7 @@
 #include "maintenance.h"
 #include "time_format.h"
 
+#include <charconv>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -107,7 +108,10 @@ int64_t parse_local_datetime(const std::string& text) {
     tm.tm_year -= 1900;
     tm.tm_mon -= 1;
     tm.tm_isdst = -1;
+    const auto input = tm;
     const auto t = std::mktime(&tm);
+    if (tm.tm_year != input.tm_year || tm.tm_mon != input.tm_mon || tm.tm_mday != input.tm_mday ||
+        tm.tm_hour != input.tm_hour || tm.tm_min != input.tm_min || tm.tm_sec != input.tm_sec) return 0;
     return t > 0 ? static_cast<int64_t>(t) : 0;
 }
 
@@ -147,11 +151,13 @@ pc2003_data read_playcount2003(const std::string& metadb_path) {
     query("SELECT m.filename, d.value FROM " + map + " m JOIN " + data + " d ON d.key = m.key", [&](sqlite3_stmt* s) {
         const auto* name = reinterpret_cast<const char*>(sqlite3_column_text(s, 0));
         const auto* blob = static_cast<const unsigned char*>(sqlite3_column_blob(s, 1));
-        if (!name || !blob || sqlite3_column_bytes(s, 1) < 24) return;
+        ++out.invalid;
+        if (!name || !blob || sqlite3_column_bytes(s, 1) != 24) return;
         const char* plus = std::strchr(name, '+');
-        if (!plus) return;
+        if (!plus || !plus[1]) return;
         pc2003_row r;
-        r.subsong = static_cast<uint32_t>(std::strtoul(name, nullptr, 10));
+        const auto parsed = std::from_chars(name, plus, r.subsong);
+        if (parsed.ec != std::errc{} || parsed.ptr != plus) return;
         r.path = plus + 1;
         // 6 little-endian uint32: first_played, last_played, loved, playcount, rating, added
         r.rec.first_played = read_u32(blob);
@@ -159,6 +165,9 @@ pc2003_data read_playcount2003(const std::string& metadb_path) {
         r.rec.loved = read_u32(blob + 8) != 0;
         r.rec.playcount = read_u32(blob + 12);
         const uint32_t rating = read_u32(blob + 16);
+        if (read_u32(blob + 8) > 1 || (r.rec.last_played && r.rec.first_played > r.rec.last_played)) return;
+        --out.invalid;
+        if (rating > 5) ++out.unsupported_ratings;
         r.rec.rating = rating <= 5 ? rating : 0;
         r.rec.added = read_u32(blob + 20);
         out.rows.push_back(std::move(r));

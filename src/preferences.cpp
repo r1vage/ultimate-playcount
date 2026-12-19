@@ -28,6 +28,7 @@ cfg_int listenbrainz_gap({0xe83f1b57, 0x09c4, 0x4a2d, {0x87, 0xf6, 0x2c, 0x91, 0
 cfg_string lastfm_user({0x7a2e5d10, 0x3c84, 0x4b97, {0xa1, 0x6e, 0x58, 0x0d, 0x92, 0xf3, 0xc4, 0x1a}}, "");
 cfg_string lastfm_key({0xc19d63f7, 0x28ab, 0x4e05, {0x8d, 0x72, 0x1f, 0xa9, 0x40, 0xb6, 0x3e, 0x85}}, "");
 cfg_string lastfm_secret({0x0e6b2f7a, 0x4d19, 0x4c83, {0x9b, 0x52, 0x7f, 0x1d, 0xa0, 0x36, 0xe8, 0x94}}, "");
+cfg_string lastfm_session_user({0x3eac3142, 0x4bd4, 0x4bd1, {0xb7, 0x26, 0x54, 0x39, 0xfc, 0x49, 0x8e, 0x1a}}, "");
 cfg_string lastfm_session({0x8f3c51d2, 0xb7a4, 0x4e6f, {0x81, 0x2e, 0x4c, 0x95, 0x0b, 0x7d, 0x63, 0xaa}}, "");
 cfg_int lastfm_summary_every({0x3f9b6d52, 0xa714, 0x4c08, {0x9e, 0x31, 0x62, 0xd8, 0x0b, 0xf5, 0x47, 0xa3}}, 50);
 cfg_bool lastfm_update({0x8c41f2d7, 0x1a63, 0x4e90, {0xb5, 0x08, 0x37, 0xd2, 0x9f, 0x60, 0xa4, 0x1e}}, true);
@@ -124,13 +125,25 @@ public:
     }
 
     void apply() override {
+        if (has(IDC_KEY)) {
+            if (text(IDC_KEY).is_empty()) uSetDlgItemText(*this, IDC_KEY, default_key);
+            if (!upc_fb::valid_pattern(text(IDC_KEY).c_str(), checked(IDC_IGNORE_CASE))) {
+                popup_message::g_show("Enter a valid, non-empty title formatting expression.", "Record key");
+                return;
+            }
+        }
+        if (has(IDC_LB_USER) && !upc_fb::lb_account.select(text(IDC_LB_USER).c_str())) return;
+        if (has(IDC_LASTFM_USER)) {
+            if (!upc_fb::lf_account.select(text(IDC_LASTFM_USER).c_str())) return;
+            if (text(IDC_LASTFM_USER) != lastfm_session_user.get() || text(IDC_LASTFM_KEY) != lastfm_key.get() ||
+                text(IDC_LASTFM_SECRET) != lastfm_secret.get() || text(IDC_LASTFM_USER).is_empty()) {
+                lastfm_session = "";
+                lastfm_session_user = "";
+            }
+            show_signed_in();
+        }
         for (auto& s : texts)
             if (has(s.id)) s.var.set(text(s.id));
-        // A blank key would give every track the same record.
-        if (has(IDC_KEY) && text(IDC_KEY).is_empty()) {
-            key.set(default_key);
-            uSetDlgItemText(*this, IDC_KEY, default_key);
-        }
         for (auto& s : checks)
             if (has(s.id)) s.var.set(checked(s.id));
         for (auto& s : numbers)
@@ -173,7 +186,7 @@ private:
     void on_change(UINT, int id, CWindow) {
         if (id == IDC_LASTFM_SIGNIN) {
             // Stores the key and secret too when it works, so the boxes and the settings agree.
-            upc_fb::lastfm_sign_in(*this, text(IDC_LASTFM_KEY).c_str(), text(IDC_LASTFM_SECRET).c_str());
+            upc_fb::lastfm_sign_in(*this, text(IDC_LASTFM_USER).c_str(), text(IDC_LASTFM_KEY).c_str(), text(IDC_LASTFM_SECRET).c_str());
             show_signed_in();
         }
         // The mode radios sit between other controls, so Windows can't group them: tick the clicked one here.

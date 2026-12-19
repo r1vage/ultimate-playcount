@@ -1,5 +1,7 @@
 #pragma once
 // Shared foobar2000-side helpers (defined in main.cpp).
+#include <atomic>
+#include <mutex>
 #include <string>
 
 #include "store.h"
@@ -10,6 +12,19 @@ inline constexpr char log_prefix[] = "[Ultimate Playcount] ";
 
 extern upc::store g_store;
 
+// Settings change on the main thread. A job checks its generation under the same lock as its commit.
+struct service_account {
+    std::mutex gate;
+    std::atomic<uint64_t> generation{0};
+    std::string user;
+    bool select(const std::string& name);
+};
+extern service_account lb_account, lf_account;
+void stop_lastfm();
+void stop_listenbrainz();
+void reset_lastfm_jobs();
+void reset_listenbrainz_jobs();
+bool valid_pattern(const std::string& pattern, bool lower);
 titleformat_object::ptr compile(const char* pattern);
 int64_t unix_now();
 // Record key of a track from its own tags; false if foobar2000 has no info for it.
@@ -40,8 +55,8 @@ void lastfm_stop_updates();  // drop the tracks still waiting
 void lastfm_love(metadb_handle_list_cref tracks, bool love);
 // Gets a session key: opens Last.fm in the browser and waits until the user allows access. On success stores the
 // key, secret and session. False if aborted or failed (the user was told).
-bool lastfm_sign_in(HWND parent, const std::string& key, const std::string& secret);
-// The body of a GET request (also for 4xx replies, which carry the service's explanation). Throws on failure.
+bool lastfm_sign_in(HWND parent, const std::string& user, const std::string& key, const std::string& secret);
+// ListenBrainz requests require a successful HTTP status.
 std::string http_get(const std::string& url, abort_callback& abort, const std::string& token = {});
 std::string http_post_json(const std::string& url, const std::string& json, const std::string& token,
                            abort_callback& abort);
