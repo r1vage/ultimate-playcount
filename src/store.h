@@ -73,12 +73,14 @@ public:
     // removed, copied if it stays). History of removed records that aren't moved is deleted.
     // `new_plays` (key, unix time): plays to add to the history, in the same transaction as the record.
     // A key in both `recs` and `removes` is kept.
+    // `clear_plays`: keys whose play history is deleted before `new_plays` are added (a history replaced).
     void put_many(const std::vector<std::pair<std::string, record>>& recs, const std::vector<std::string>& removes = {},
                   const std::vector<std::pair<std::string, std::string>>& moves = {},
                   const std::vector<std::pair<std::string, int64_t>>& new_plays = {},
                   const std::vector<std::pair<std::string, int64_t>>& new_skips = {},
                   std::optional<uint64_t> expected = {}, const std::string& pattern = {},
-                  const std::vector<std::pair<std::string, lastfm_track>>& snapshots = {}, bool* committed = nullptr);
+                  const std::vector<std::pair<std::string, lastfm_track>>& snapshots = {}, bool* committed = nullptr,
+                  const std::vector<std::string>& clear_plays = {});
     // Writes `rec` unless the key already has a record, as one step: safe against another thread writing the same
     // key at the same time. Throws std::runtime_error on failure.
     void add_if_missing(const std::string& key, const record& rec);

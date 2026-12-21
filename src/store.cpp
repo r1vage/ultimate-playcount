@@ -315,7 +315,8 @@ void store::put_many(const std::vector<std::pair<std::string, record>>& recs, co
                      const std::vector<std::pair<std::string, int64_t>>& new_plays,
                      const std::vector<std::pair<std::string, int64_t>>& new_skips,
                      std::optional<uint64_t> expected, const std::string& pattern,
-                     const std::vector<std::pair<std::string, lastfm_track>>& snapshots, bool* committed) {
+                     const std::vector<std::pair<std::string, lastfm_track>>& snapshots, bool* committed,
+                     const std::vector<std::string>& clear_plays) {
     std::lock_guard lock(m_lock);
     for (const auto& pair : snapshots)
         if (m_lastfm.count(pair.first)) throw std::runtime_error("Last.fm updated during import. Review the changes again.");
@@ -363,6 +364,10 @@ void store::put_many(const std::vector<std::pair<std::string, record>>& recs, co
             sqlite3_bind_text(del.s, 1, key.c_str(), -1, SQLITE_TRANSIENT);
             step(del.s);
         }
+        for (auto& key : clear_plays) {
+            sqlite3_bind_text(del_plays.s, 1, key.c_str(), -1, SQLITE_TRANSIENT);
+            step(del_plays.s);
+        }
         statement add_play(m_db, "INSERT INTO plays (rec, played_at) SELECT id, ?2 FROM records WHERE key = ?1");
         for (auto& [key, at] : new_plays) {
             sqlite3_bind_text(add_play.s, 1, key.c_str(), -1, SQLITE_TRANSIENT);
@@ -391,6 +396,7 @@ void store::put_many(const std::vector<std::pair<std::string, record>>& recs, co
         for (auto& [from, to] : moves) touched.insert({from, to});
         for (auto& [key, at] : new_plays) touched.insert(key);
         for (auto& [key, at] : new_skips) touched.insert(key);
+        touched.insert(clear_plays.begin(), clear_plays.end());
         reload_history(touched);
         return;
     }
@@ -403,6 +409,7 @@ void store::put_many(const std::vector<std::pair<std::string, record>>& recs, co
         auto& times = m_skips[key];
         times.insert(std::upper_bound(times.begin(), times.end(), at), at);
     }
+    for (auto& key : clear_plays) m_plays.erase(key);
     for (auto& [key, at] : new_plays) {
         auto& times = m_plays[key];
         times.insert(std::upper_bound(times.begin(), times.end(), at), at);

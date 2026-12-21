@@ -1345,7 +1345,8 @@ void import_playcount2003() {
                            replace_rules);
 }
 
-bool import_source(const char* dll, std::initializer_list<const char*> names) {
+// module: the component's file name without ".dll", as componentversion::get_file_name gives it.
+bool import_source(const char* module, std::initializer_list<const char*> names) {
     for (const auto& name : fields().names)
         if (std::any_of(names.begin(), names.end(), [&](const char* alias) { return !_stricmp(name.c_str(), alias); })) {
             popup_message::g_show("Disable the matching field aliases or change the prefix and restart before importing.",
@@ -1357,15 +1358,15 @@ bool import_source(const char* dll, std::initializer_list<const char*> names) {
     while (components.next(component)) {
         pfc::string8 file;
         component->get_file_name(file);
-        if (!_stricmp(file.c_str(), dll)) return true;
+        if (!_stricmp(file.c_str(), module)) return true;
     }
-    popup_message::g_show(PFC_string_formatter() << "Install and enable " << dll << " before importing.",
+    popup_message::g_show(PFC_string_formatter() << "Install and enable " << module << " before importing.",
                           "Ultimate Playcount");
     return false;
 }
 
 void import_foo_playcount() {
-    if (!import_source("foo_playcount.dll", {"play_count", "first_played", "last_played", "added", "rating"})) return;
+    if (!import_source("foo_playcount", {"play_count", "first_played", "last_played", "added", "rating"})) return;
     // foo_playcount's storage isn't documented: read its fields while it is installed.
     const auto tracks = known_tracks();
 
@@ -1484,8 +1485,178 @@ void export_foo_playcount() {
     popup_message::g_show(msg, title);
 }
 
+// ---- CSV (Library > Ultimate Playcount) ----
+
+void export_csv() {
+    const char title[] = "Export to CSV";
+    pfc::string8 file = "ultimate playcount.csv";
+    if (!fb2k::getOpenFileName(core_api::get_main_window(), "CSV files|*.csv", 0, "csv", title, nullptr, file, TRUE))
+        return;
+    std::vector<upc::csv_row> rows;
+    size_t plays = 0;
+    for (auto& [key, rec] : g_store.all()) {
+        rows.push_back({key, std::move(rec), g_store.play_times(key)});
+        plays += rows.back().plays.size();
+    }
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.key < b.key; });
+    const auto zone = upc::zone_name();
+    std::ofstream out(fs_path(file), std::ios::binary);
+    out << upc::records_csv(rows, zone);
+    out.close();
+    if (!out) {
+        popup_message::g_complain(PFC_string_formatter() << "Ultimate Playcount: could not write " << file);
+        return;
+    }
+    popup_message::g_show(
+        PFC_string_formatter()
+            << "Exported " << rows.size() << " records with " << plays << " dated plays to:\n" << file
+            << "\n\nTime zone: added, first_played and last_played are in this computer's local time (" << zone.c_str()
+            << "); the play history (plays) is in UTC. Imported on a computer set to another time zone, the local "
+               "dates shift by the difference.\n\nIn a spreadsheet: keep the dates as text and save as \"CSV UTF-8\". "
+               "A cell holds about 1,500 dated plays; a longer history is cut off when the spreadsheet saves it, and "
+               "the import then leaves that row out.",
+        title);
+}
+
+void import_csv(bool overwrite) {
+    const char* title = overwrite ? "Import from CSV, overwriting" : "Import from CSV, adding";
+    pfc::string8 file;
+    if (!fb2k::getOpenFileName(core_api::get_main_window(), "CSV files|*.csv", 0, "csv", title, nullptr, file, FALSE))
+        return;
+    std::ifstream in(fs_path(file), std::ios::binary);
+    const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    if (!in.is_open() || in.bad()) {
+        popup_message::g_complain(PFC_string_formatter() << "Ultimate Playcount: could not read " << file);
+        return;
+    }
+    // Keys are compared byte for byte: text in another encoding would make records nothing matches.
+    if (!pfc::is_valid_utf8(text.c_str(), text.size())) {
+        popup_message::g_show("The file isn't UTF-8 text. In a spreadsheet, save it as \"CSV UTF-8\".", title);
+        return;
+    }
+    upc::csv_file data;
+    try {
+        data = upc::parse_records_csv(text);
+    } catch (const std::exception& e) {
+        popup_message::g_complain(PFC_string_formatter() << "Ultimate Playcount: cannot import " << file, e);
+        return;
+    }
+
+    const uint64_t revision = g_store.revision();
+    std::vector<std::pair<std::string, upc::record>> batch;
+    std::vector<std::pair<std::string, int64_t>> new_plays;
+    std::vector<std::string> clear, errors = data.errors;
+    std::set<std::string> seen;
+    metadb_handle_list tracks;
+    size_t fresh = 0, changed = 0, unchanged = 0, by_path = 0, no_track = 0;
+    for (const auto& row : data.rows) {
+        std::string key = row.key;
+        auto existing = g_store.get(key);
+        bool found = false;
+        if (!row.rec.path.empty()) {
+            const pfc::string8 path = row.rec.path.find("://") != std::string::npos
+                                          ? pfc::string8(row.rec.path.c_str())
+                                          : pfc::string8(PFC_string_formatter() << "file://" << row.rec.path.c_str());
+            const auto track = metadb::get()->handle_create(path, row.rec.subsong);
+            std::string track_key;
+            if (key_of(track, track_key)) {
+                found = true;
+                tracks.add_item(track);
+                // Exported with another record key pattern: the track's key here wins over one we don't have.
+                if (!existing && track_key != key) {
+                    key = track_key;
+                    existing = g_store.get(key);
+                    ++by_path;
+                }
+            }
+        }
+        if (!seen.insert(key).second) {
+            errors.push_back("line " + std::to_string(row.line) + ": same record as an earlier line");
+            continue;
+        }
+        const auto have = existing ? g_store.play_times(key) : std::vector<int64_t>{};
+        upc::record base; // a new record: the file's labels, no numbers yet
+        if (existing) base = *existing;
+        else {
+            base.artist = row.rec.artist;
+            base.title = row.rec.title;
+            base.album = row.rec.album;
+            base.path = row.rec.path;
+            base.subsong = row.rec.subsong;
+        }
+        const auto c = overwrite ? upc::csv_overwrite(base, have, row, data.has_plays) : upc::csv_add(base, have, row);
+        if (existing && upc::same_stats(*existing, c.rec) && c.add_plays.empty() && !c.clear_plays) {
+            ++unchanged;
+            continue;
+        }
+        ++(existing ? changed : fresh);
+        if (!existing && !found) ++no_track;
+        batch.emplace_back(key, c.rec);
+        if (c.clear_plays) clear.push_back(key);
+        for (const auto at : c.add_plays) new_plays.emplace_back(key, at);
+    }
+
+    pfc::string_formatter msg;
+    msg << data.rows.size() + data.errors.size() << " rows in " << file << "\n\nNew records: " << fresh
+        << "\nUpdated records: " << changed << "\nAlready up to date: " << unchanged;
+    if (by_path) msg << "\nFound by file path (the file has another record key): " << by_path;
+    if (no_track) msg << "\nNew records whose track foobar2000 doesn't know right now: " << no_track;
+    if (!new_plays.empty()) msg << "\nDated plays to add: " << new_plays.size();
+    if (!clear.empty()) msg << "\nPlay histories replaced: " << clear.size();
+    if (!errors.empty()) {
+        msg << "\n\nLeft out, " << errors.size() << " rows:";
+        for (size_t i = 0; i < errors.size() && i < 5; ++i) msg << "\n" << errors[i].c_str();
+        if (errors.size() > 5) msg << "\n...";
+    }
+    const auto zone = upc::zone_name();
+    const bool other_zone = !data.zone.empty() && data.zone != zone;
+    if (other_zone)
+        msg << "\n\nTIME ZONE WARNING: the file's dates were written in " << data.zone.c_str()
+            << ", this computer is set to " << zone.c_str() << ". Added, first played and last played will be off by "
+               "the difference. The play history is in UTC and is not affected.";
+    else
+        msg << "\n\nTime zone: added, first played and last played are read as this computer's local time ("
+            << zone.c_str() << "); the play history as UTC.";
+    if (batch.empty()) {
+        popup_message::g_show(msg << "\n\nNothing to import.", title);
+        return;
+    }
+    msg << "\n\n"
+        << (overwrite ? "Overwriting: for each record in the file, play count, dates, rating and loved mark become the "
+                        "file's, empty ones included."
+                      : "Adding: dated plays missing here join the history and the play count. Plays without a date "
+                        "aren't added up: the larger number of them is kept. Earliest first played and added, latest "
+                        "last played. A rating or loved mark set here stays; empty ones are taken from the file.");
+    if (overwrite)
+        msg << (data.has_plays ? " Its play history replaces the one here." : " The file has no plays column: "
+                                                                               "the play history here stays.");
+    msg << " Records not in the file aren't touched.\n\nA backup of your Ultimate Playcount database is made first. "
+           "Import now?";
+    if (uMessageBox(core_api::get_main_window(), msg, title,
+                    MB_YESNO | (other_zone || !errors.empty() ? MB_ICONWARNING : MB_ICONQUESTION)) != IDYES)
+        return;
+
+    pfc::string8 backup;
+    try {
+        backup = make_backup("import");
+    } catch (const std::exception& e) {
+        popup_message::g_complain("Ultimate Playcount: import failed, nothing was changed", e);
+        return;
+    }
+    try {
+        g_store.put_many(batch, {}, {}, new_plays, {}, revision, {}, {}, nullptr, clear);
+    } catch (const std::exception& e) {
+        popup_message::g_complain(PFC_string_formatter() << "Ultimate Playcount: import failed. The backup made "
+                                                            "before it: " << backup, e);
+        return;
+    }
+    metadb_io::get()->dispatch_refresh(tracks);
+    popup_message::g_show(PFC_string_formatter() << "Imported " << batch.size() << " records.\n\nBackup: " << backup,
+                          title);
+}
+
 void import_enhanced_stats() {
-    if (!import_source("foo_enhanced_playcount.dll", {"played_times_js", "lastfm_played_times_js"})) return;
+    if (!import_source("foo_enhanced_playcount", {"played_times_js", "lastfm_played_times_js"})) return;
     // Its storage isn't documented: read its fields while it is installed. Its Last.fm plays and its local ones stay
     // apart here too: the first go to the Last.fm numbers, the second to the play history. No count or date changes.
     const auto tracks = known_tracks();
@@ -1635,6 +1806,15 @@ constexpr menu_command import_commands[] = {
      "Imports every dated play from Enhanced Playback Statistics (it must be installed).", import_enhanced_stats},
     {{0xf9d56263, 0xdc79, 0x4efa, {0xaf, 0xb2, 0xee, 0xc3, 0x9d, 0xd8, 0x0e, 0x2a}}, "Export for foo_playcount...",
      "Writes play counts, dates and ratings as an XML file foo_playcount can import.", export_foo_playcount},
+    {{0xe3796c4f, 0x37c9, 0x48ec, {0x8e, 0xd0, 0x28, 0x61, 0xc5, 0xdd, 0x56, 0x10}}, "Export to CSV...",
+     "Writes every record, with its dated plays, as a CSV file for spreadsheets or another computer.", export_csv},
+    {{0x267d77e6, 0xeb1a, 0x44fa, {0x8c, 0x03, 0xb5, 0x0b, 0xe0, 0x9d, 0x6b, 0x9b}},
+     "Import from CSV, adding to existing data...",
+     "Adds the records and dated plays of a CSV export to the ones here, without counting a play twice.",
+     [] { import_csv(false); }},
+    {{0xab98fb24, 0xf7c2, 0x496e, {0x9a, 0x75, 0xd3, 0x6f, 0x3f, 0x38, 0xae, 0xe0}},
+     "Import from CSV, overwriting existing data...",
+     "Replaces the numbers and play history of each record in a CSV file with the file's.", [] { import_csv(true); }},
 };
 constexpr menu_command lastfm_commands[] = {
     {{0xa4e19c73, 0x5d02, 0x4f86, {0x9b, 0x3a, 0x71, 0xc8, 0x0e, 0xd5, 0x62, 0xf9}},

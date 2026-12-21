@@ -3,6 +3,20 @@
 What changed in each version of Ultimate Playcount, in plain words. The list starts at version 0.14.0; everything
 the component can do is in the [README](README.md).
 
+## [0.31.0] - 2026-12-21
+
+### Added
+
+- **Export to CSV** and **Import from CSV** (Library › Ultimate Playcount): every record with its dated plays, for
+  spreadsheets or another computer. The import either adds to the data here, without counting a play twice, or
+  overwrites it. It warns when the file was written in another time zone. See
+  [CSV export and import](README.md#csv-export-and-import).
+
+### Fixed
+
+- **Import from foo_playcount** and **Import from Enhanced Playback Statistics** said the component wasn't installed
+  even when it was (0.30.0).
+
 ## [0.30.0] - 2026-12-19
 
 ### Upgrade

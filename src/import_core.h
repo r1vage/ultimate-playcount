@@ -61,4 +61,47 @@ struct foo_playcount_entry {
 // The XML foo_playcount's own export writes and its import reads (Library > Playback Statistics).
 std::string foo_playcount_xml(const std::vector<foo_playcount_entry>& entries);
 
+// ---- CSV: one row per record, its dated plays in one cell ----
+
+struct csv_row {
+    std::string key;
+    record rec;                 // labels and numbers as in the file
+    std::vector<int64_t> plays; // dated plays, Unix seconds, sorted
+    size_t line = 0;            // where the row starts in the file (import only)
+};
+
+// UTF-8 with BOM and CRLF, for spreadsheets. Added / first / last played in local time, with `zone` (zone_name())
+// in their column headers; the plays as "2026-10-16T11:05:09Z|..." in UTC.
+std::string records_csv(const std::vector<csv_row>& rows, const std::string& zone);
+
+struct csv_file {
+    std::vector<csv_row> rows;
+    std::vector<std::string> errors; // "line 12: ..." for each row left out
+    bool has_plays = false;          // the file has a plays column
+    std::string zone;                // from the date column headers; empty if they don't say
+};
+
+// Reads what records_csv writes, also after a spreadsheet saved it again: ';' as separator, columns moved, added
+// or missing. Only "key" is required. A row with a value that can't be read is left out whole, with an error.
+// Throws std::runtime_error if the first line has no key column.
+csv_file parse_records_csv(const std::string& text);
+
+// How a CSV row lands on the stored record `ours` (its dated plays `our_plays`, sorted). For a new record pass
+// a record with the labels only and no plays.
+struct csv_change {
+    record rec;
+    std::vector<int64_t> add_plays;
+    bool clear_plays = false; // delete the stored history before adding add_plays
+};
+
+// Adding: dated plays missing here join the history and the play count. Plays without a date can't be told apart,
+// so the larger number of them is kept, not the sum; importing the same file twice changes nothing. Dates, rating
+// and loved mark as merge().
+csv_change csv_add(const record& ours, const std::vector<int64_t>& our_plays, const csv_row& row);
+
+// Overwriting: play count, dates, rating and loved mark become the file's, empty ones included; with
+// `has_plays` the history too. The play count is never below the number of dated plays.
+csv_change csv_overwrite(const record& ours, const std::vector<int64_t>& our_plays, const csv_row& row,
+                         bool has_plays);
+
 } // namespace upc

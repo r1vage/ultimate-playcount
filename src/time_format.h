@@ -1,6 +1,8 @@
 #pragma once
 // Text forms of the date fields. No foobar2000 dependency.
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <string>
 
@@ -62,6 +64,18 @@ inline std::string format_ago2(int64_t ts, int64_t now) {
     part(days / 7, "w");
     part(days % 7, "d");
     return out;
+}
+
+// This computer's time zone as its standard offset, e.g. "UTC+03:00". Daylight saving time is left out, so the
+// name stays the same all year.
+inline std::string zone_name() {
+    _tzset();
+    long west = 0;
+    _get_timezone(&west);
+    const long east = -west / 60;
+    char buf[16];
+    std::snprintf(buf, sizeof buf, "UTC%c%02ld:%02ld", east < 0 ? '-' : '+', std::labs(east) / 60, std::labs(east) % 60);
+    return buf;
 }
 
 } // namespace upc

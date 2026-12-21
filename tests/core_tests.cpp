@@ -1036,6 +1036,87 @@ static void test_store_skips() {
 }
 
 // Play history: logged with the record, follows moves, copies on shared keys, goes with removed records.
+static void test_csv() {
+    using v = std::vector<int64_t>;
+    upc::csv_row a{"k,1", plays(3), {1760000000, 1760100000}};
+    a.rec.artist = "Say \"hi\"; ok";
+    a.rec.title = "Line\nbreak";
+    a.rec.path = "E:\\Music\\a.flac";
+    a.rec.subsong = 2;
+    a.rec.rating = 4;
+    a.rec.loved = -1;
+    a.rec.added = upc::parse_local_datetime("2024-03-05 07:08:09");
+    a.rec.first_played = upc::parse_local_datetime("2024-03-06 07:08:09");
+    a.rec.last_played = upc::parse_local_datetime("2025-03-06 07:08:09");
+    const upc::csv_row b{"plain", upc::record{}, {}};
+    const auto text = upc::records_csv({a, b}, "UTC+03:00");
+    CHECK(text.rfind("\xEF\xBB\xBFkey,artist,", 0) == 0);
+    CHECK(text.find(",\"added (local, UTC+03:00)\",") != std::string::npos);
+    CHECK(text.find("2025-10-09T08:53:20Z|2025-10-10T12:40:00Z") != std::string::npos);
+
+    auto f = upc::parse_records_csv(text);
+    CHECK(f.errors.empty() && f.has_plays && f.zone == "UTC+03:00" && f.rows.size() == 2);
+    if (f.rows.size() == 2) {
+        const auto& r = f.rows[0];
+        CHECK(r.key == "k,1" && r.rec.artist == a.rec.artist && r.rec.title == a.rec.title && r.rec.path == a.rec.path);
+        CHECK(r.rec.subsong == 2 && r.rec.playcount == 3 && r.rec.rating == 4 && r.rec.loved == -1);
+        CHECK(upc::same_stats(r.rec, a.rec) && r.plays == a.plays && r.line == 2);
+        CHECK(f.rows[1].key == "plain" && f.rows[1].plays.empty() && f.rows[1].line == 4); // the line break moved it
+    }
+
+    // A spreadsheet's re-save: ';', columns moved, unknown ones, no BOM, no plays column.
+    f = upc::parse_records_csv("Notes;playcount;key\r\nx;7;a\r\n\r\n;8;b\n");
+    CHECK(f.errors.empty() && !f.has_plays && f.zone.empty() && f.rows.size() == 2);
+    CHECK(f.rows.size() == 2 && f.rows[0].rec.playcount == 7 && f.rows[1].key == "b" && f.rows[1].line == 4);
+
+    // Bad rows are left out whole, with their line.
+    f = upc::parse_records_csv("key,rating,playcount,last_played,plays\n"
+                               "a,6,,,\n"
+                               "b,,x,,\n"
+                               "c,,,16.10.2026 13:05,\n"
+                               "d,,,,2026-10-16T11:05:09\n"
+                               ",,,,\n"
+                               "e,,,,2026-10-16T11:05:09Z|2026-02-30T11:05:09Z\n"
+                               "f,,1,,2026-10-16T11:05:09Z|2026-10-16T11:05:09Z\n"
+                               "f,,,,\n");
+    CHECK(f.rows.size() == 1 && f.errors.size() == 7);
+    CHECK(f.rows.size() == 1 && f.rows[0].key == "f" && f.rows[0].plays.size() == 1); // duplicates dropped
+    CHECK(!f.errors.empty() && f.errors[0].rfind("line 2: bad rating", 0) == 0 && f.errors.back().rfind("line 9:", 0) == 0);
+    CHECK(f.errors.size() == 7 && f.errors[3].find("expected 2026-10-16T11:05:09Z") != std::string::npos);
+    f = upc::parse_records_csv("key,plays\na,\"" + std::string(32767, 'x') + "\"\n");
+    CHECK(f.rows.empty() && f.errors.size() == 1 && f.errors[0].find("32,767") != std::string::npos);
+    bool threw = false;
+    try { upc::parse_records_csv("artist,title\nx,y\n"); } catch (const std::runtime_error&) { threw = true; }
+    CHECK(threw);
+
+    // Adding: histories joined, undated plays not added up, idempotent.
+    upc::record ours = plays(5, 100, 300);
+    ours.rating = 2;
+    upc::csv_row row{"k", plays(4, 50, 400), {50, 200, 400}};
+    row.rec.rating = 5;
+    auto c = upc::csv_add(ours, {100, 300}, row); // ours: 2 dated + 3 undated; file: 3 dated + 1 undated
+    CHECK(c.add_plays == (v{50, 200, 400}) && !c.clear_plays);
+    CHECK(c.rec.playcount == 8 && c.rec.first_played == 50 && c.rec.last_played == 400 && c.rec.rating == 2);
+    const auto again = upc::csv_add(c.rec, {50, 100, 200, 300, 400}, row);
+    CHECK(again.add_plays.empty() && upc::same_stats(again.rec, c.rec));
+    c = upc::csv_add(upc::record{}, {}, row); // a new record
+    CHECK(c.rec.playcount == 4 && c.add_plays == (v{50, 200, 400}) && c.rec.rating == 5);
+
+    // Overwriting: the file's numbers, empty ones included; the history replaced only when it differs.
+    row.rec.rating = 0;
+    c = upc::csv_overwrite(ours, {100, 300}, row, true);
+    CHECK(c.clear_plays && c.add_plays == (v{50, 200, 400}) && c.rec.playcount == 4 && c.rec.rating == 0);
+    CHECK(c.rec.first_played == 50 && c.rec.last_played == 400);
+    c = upc::csv_overwrite(ours, {50, 200, 400}, row, true);
+    CHECK(!c.clear_plays && c.add_plays.empty());
+    c = upc::csv_overwrite(ours, {100, 300}, row, false); // no plays column: history stays
+    CHECK(!c.clear_plays && c.add_plays.empty() && c.rec.playcount == 4);
+    row.rec.playcount = 1;
+    CHECK(upc::csv_overwrite(ours, {}, row, true).rec.playcount == 3); // never below the dated plays
+
+    CHECK(upc::zone_name().rfind("UTC", 0) == 0 && upc::zone_name().size() == 9);
+}
+
 static void test_store_plays() {
     const auto path = (std::filesystem::temp_directory_path() / "upc_plays.db").string();
     std::error_code ec;
@@ -1073,6 +1154,13 @@ static void test_store_plays() {
         upc::store s;
         s.open(path);
         CHECK(s.play_times("d").empty() && s.play_times("b").size() == 1 && s.size() == 1);
+        s.put_many({{"b", plays(2)}}, {}, {}, {{"b", 700}, {"b", 600}}, {}, {}, {}, {}, nullptr, {"b"}); // replaced
+        CHECK((s.play_times("b") == std::vector<int64_t>{600, 700}));
+    }
+    {
+        upc::store s;
+        s.open(path);
+        CHECK((s.play_times("b") == std::vector<int64_t>{600, 700}));
     }
     for (auto ext : {"", "-wal", "-shm"}) std::filesystem::remove(path + ext, ec);
 }
@@ -1354,6 +1442,7 @@ int main() {
     test_backups_to_prune();
     test_parse_datetime();
     test_parse_played_times();
+    test_csv();
     test_lastfm_parse();
     test_lastfm_store();
     test_listenbrainz();

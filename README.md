@@ -319,6 +319,35 @@ To restore one: close foobar2000 and copy it over `ultimate_playcount.db`. If `-
 before 0.12.1 are next to it, delete them. The `.db` file alone is the whole database, so copying it while
 foobar2000 is closed gives a complete copy.
 
+### CSV export and import
+
+**Library › Ultimate Playcount › Export to CSV...** writes every record as one row: key, artist, title, album,
+path, subsong, play count, rating, loved mark, added, first played, last played, and `plays`, every dated play
+joined with `|`. Skips and the Last.fm and ListenBrainz data are left out.
+
+Time zones: added, first played and last played are in the exporting computer's local time, and their column
+headers name its time zone, e.g. `added (local, UTC+03:00)`. The plays are in UTC, e.g. `2026-10-16T11:05:09Z`.
+If the import runs on a computer set to another time zone, it warns that the three local dates will be off by the
+difference. The play history is not affected.
+
+Two import commands, both of which show what would change, ask first and make a backup:
+
+- **Import from CSV, adding to existing data...** Dated plays missing here join the history and the play count.
+  A play at the same second isn't added twice, so the same file can be imported again without counting anything
+  twice. Plays without a date can't be matched, so the larger number of them is kept rather than the sum. A rating
+  or loved mark already set here stays.
+- **Import from CSV, overwriting existing data...** For each record in the file, the play count, dates, rating and
+  loved mark become the file's, empty values included, and so does the play history if the file has a `plays`
+  column.
+
+Records not in the file are left as they are. A row is matched by its key. If that key isn't in the database,
+the row is matched by the track's path, so an export made with another record key pattern still finds its
+tracks. A row with a value that can't be read is left out, and the import lists its line number.
+
+In a spreadsheet, keep the dates as text and save as **CSV UTF-8**. Either `,` or `;` works as the separator. One
+cell holds at most 32,767 characters, which is about 1,500 dated plays. A spreadsheet cuts a longer history short
+when it saves, and the import then leaves that row out instead of losing the plays.
+
 ## What changed
 
 See [CHANGELOG.md](CHANGELOG.md) for what changed in each version.
