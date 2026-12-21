@@ -637,12 +637,12 @@ static void test_foo_playcount_export() {
     a.rec.playcount = 4;
     a.rec.first_played = a.rec.added = 1267554650; // 129120282500000000
     a.rec.last_played = 1442318718;                // 130867923180000000
-    a.paths = {"E:\\rivage\\Music\\A Static Lullaby\\08 - Life In A Museum.mp3"};
+    a.paths = {{"E:\\rivage\\Music\\A Static Lullaby\\08 - Life In A Museum.mp3", 0}};
     upc::foo_playcount_entry b;
     b.id = 0x7113ddfa9a8b7094;
     b.rec.added = 1267554650;
     b.rec.rating = 5;
-    b.paths = {"E:\\x\\06 - I'm With You.mp3", "E:\\x\\Tom & Jerry <\"1\">.mp3"};
+    b.paths = {{"E:\\x\\06 - I'm With You.mp3", 0}, {"E:\\x\\Tom & Jerry <\"1\">.mp3", 0}};
     upc::foo_playcount_entry empty; // nothing but an ID: Count="0" and no dates
     empty.id = 1;
 
@@ -667,6 +667,12 @@ static void test_foo_playcount_export() {
         CHECK(upc::foo_playcount_xml({b}).find("Rating=\"" + std::to_string(scale[r - 1]) + "\" RatingFriendly=\"" +
                                                std::to_string(r) + "\"") != std::string::npos);
     }
+    // CUE tracks share the sheet's path: the subsong tells them apart.
+    upc::foo_playcount_entry cue;
+    cue.id = 2;
+    cue.paths = {{"E:\\x\\album.cue", 3}};
+    CHECK(upc::foo_playcount_xml({cue}).find("<Item Path=\"E:\\x\\album.cue\" Subsong=\"3\"></Item>") !=
+          std::string::npos);
 }
 
 static void test_read_foo_playcount_ids() {

@@ -3,6 +3,13 @@
 What changed in each version of Ultimate Playcount, in plain words. The list starts at version 0.14.0; everything
 the component can do is in the [README](README.md).
 
+## [0.31.1] - 2026-12-21
+
+### Fixed
+
+- **Export for foo_playcount** wrote every track of a CUE sheet (or any file with several tracks) as the same file.
+  Each track's subsong is now written too, as foo_playcount does.
+
 ## [0.31.0] - 2026-12-21
 
 ### Added

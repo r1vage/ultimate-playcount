@@ -55,7 +55,7 @@ std::unordered_map<std::string, uint64_t> read_foo_playcount_ids(const std::stri
 struct foo_playcount_entry {
     uint64_t id = 0;
     record rec;
-    std::vector<std::string> paths; // native paths of the tracks sharing the ID
+    std::vector<std::pair<std::string, uint32_t>> paths; // native path and subsong of the tracks sharing the ID
 };
 
 // The XML foo_playcount's own export writes and its import reads (Library > Playback Statistics).

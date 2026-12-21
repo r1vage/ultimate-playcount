@@ -1456,7 +1456,7 @@ void export_foo_playcount() {
         // Tracks foo_playcount counts as one: one entry, numbers combined without adding up.
         e.rec = e.paths.empty() ? *rec : upc::merge(e.rec, *rec);
         e.id = id->second;
-        e.paths.push_back(native_path(track));
+        e.paths.emplace_back(native_path(track), track->get_subsong_index());
     }
     if (by_id.empty()) {
         popup_message::g_show(PFC_string_formatter() << "Nothing to export: " << with_data << " library and playlist "

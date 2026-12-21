@@ -216,7 +216,10 @@ std::string foo_playcount_xml(const std::vector<foo_playcount_entry>& entries) {
             out += " Rating=\"" + std::to_string(rating_scale[e.rec.rating]) + "\" RatingFriendly=\"" +
                    std::to_string(e.rec.rating) + "\"";
         out += " >\n";
-        for (const auto& p : e.paths) out += "<Item Path=\"" + xml_escape(p) + "\"></Item>";
+        // Subsong only when not 0, as foo_playcount writes it: tracks of one CUE sheet share its path.
+        for (const auto& [p, subsong] : e.paths)
+            out += "<Item Path=\"" + xml_escape(p) + "\"" +
+                   (subsong ? " Subsong=\"" + std::to_string(subsong) + "\"" : std::string()) + "></Item>";
         out += "  </Entry>\n";
     }
     return out + "</PlaybackStatistics>";
