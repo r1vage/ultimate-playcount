@@ -43,10 +43,7 @@ inline std::string format_ago(int64_t seconds) {
 inline std::string format_ago2(int64_t ts, int64_t now) {
     auto day_number = [](int64_t t) {
         std::tm tm = local_tm(t);
-        tm.tm_hour = 12; // noon: immune to DST shifts
-        tm.tm_min = tm.tm_sec = 0;
-        tm.tm_isdst = -1;
-        return static_cast<int64_t>(std::mktime(&tm)) / 86400;
+        return static_cast<int64_t>(_mkgmtime(&tm)) / 86400; // local time read as UTC: every day has 24 hours
     };
     int64_t days = day_number(now) - day_number(ts);
     if (days <= 0) return "Today";

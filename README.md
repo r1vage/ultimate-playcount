@@ -183,8 +183,8 @@ Good to know:
 In Preferences › Tools › Ultimate Playcount › **Last.fm**, enter your username and
 [API key](https://www.last.fm/api/account/create), then click Apply. For personal keys the
 [key owner needs Pro for history lookups and Love](https://support.last.fm/t/api-keys-will-require-pro-from-1st-december/121030).
-On error 33 the component stops queued lookups and feedback. After restoring access, use **Update from Last.fm**
-to retry, then repeat any unsent Love or Unlove actions.
+On error 33, or when Last.fm refuses the key (errors 10 and 26), the component stops queued lookups and feedback.
+After restoring access, use **Update from Last.fm** to retry, then repeat any unsent Love or Unlove actions.
 
 To send **Love** and **Unlove** to Last.fm too, add the key's **shared secret** (shown next to the key on
 last.fm/api/accounts) and click **Sign in to Last.fm...**. Your browser opens Last.fm; click **Yes, allow access**
@@ -238,7 +238,8 @@ Preferences › Tools › Ultimate Playcount › **ListenBrainz**: your user nam
 nothing else. To send **Love** and **Unlove** too, add your user token from listenbrainz.org/settings (kept in
 foobar2000's settings). The token owner is verified before sending any batch. Give same-name recordings
 distinct MUSICBRAINZ_TRACKID tags. Ambiguous names, failed lookups, and unconfirmed writes are left
-unresolved. For conflicting legacy actions, select the intended mark again.
+unresolved. A track ListenBrainz does not know is looked up again after a restart. For conflicting legacy actions,
+select the intended mark again.
 
 ListenBrainz cannot be asked about a single track. It only offers your whole list of listens (and a list of your top
 1000 tracks). So Ultimate Playcount downloads the listens and counts them per track itself. A listen belongs to a
@@ -355,10 +356,8 @@ See [CHANGELOG.md](CHANGELOG.md) for what changed in each version.
 ## Build
 
 You need Visual Studio 2022 (or Build Tools 2022) with *Desktop development with C++* and a Windows SDK. The
-foobar2000 SDK is included in `sdk/`. SQLite and WTL are not in the repository: put the
-[SQLite amalgamation](https://sqlite.org/download.html) files `sqlite3.c` and `sqlite3.h` in `third_party/sqlite/`
-and the [WTL headers](https://sourceforge.net/projects/wtl/) in `third_party/wtl/include/`. Visual Studio needs ATL
-installed too. The build script runs the core tests on both platforms before packaging.
+foobar2000 SDK (`sdk/`), SQLite and WTL (`third_party/`) are included. Visual Studio needs ATL installed too. The build
+script runs the core tests on both platforms before packaging.
 
 ```powershell
 scripts\build.ps1          # builds x64 and x86 Release, runs the tests on both, writes dist\foo_ultimate_playcount-<version>.fb2k-component

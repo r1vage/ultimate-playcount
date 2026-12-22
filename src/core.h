@@ -56,7 +56,7 @@ void lastfm_love(metadb_handle_list_cref tracks, bool love);
 // Gets a session key: opens Last.fm in the browser and waits until the user allows access. On success stores the
 // key, secret and session. False if aborted or failed (the user was told).
 bool lastfm_sign_in(HWND parent, const std::string& user, const std::string& key, const std::string& secret);
-// ListenBrainz requests require a successful HTTP status.
+// The reply's body, also for an HTTP error: the caller checks it. Throws when the service can't be reached.
 std::string http_get(const std::string& url, abort_callback& abort, const std::string& token = {});
 std::string http_post_json(const std::string& url, const std::string& json, const std::string& token,
                            abort_callback& abort);

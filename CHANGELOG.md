@@ -3,6 +3,50 @@
 What changed in each version of Ultimate Playcount, in plain words. The list starts at version 0.14.0; everything
 the component can do is in the [README](README.md).
 
+## [0.33.0] - 2026-12-22
+
+### Changed
+
+- When ListenBrainz corrects a listen's release or recording ID, which it does shortly after most songs, only that
+  listen is updated and only the tracks it can belong to are redrawn. All listens used to be loaded again and the whole
+  library redrawn, which could make a big library stutter.
+
+### Fixed
+
+- **"Days ago"** could be one day off in time zones like New Zealand's when the clocks changed between the two dates.
+
+## [0.32.0] - 2026-12-22
+
+### Changed
+
+- **Love, Hate and Unlove** on many tracks at once are saved for ListenBrainz in one go, so foobar2000 no longer
+  freezes for seconds.
+- A Love, Hate or Unlove for a track ListenBrainz doesn't know is looked up once, then again only after a restart. It
+  used to be asked about after every song, which slowed each sync down.
+- A mistyped **ListenBrainz user name** is now reported as such ("Cannot find user") instead of as a connection problem.
+
+### Fixed
+
+- A wrong or suspended **Last.fm API key** printed an error every 10 seconds. Lookups and Love now pause until the key
+  is changed or you choose **Update from Last.fm**.
+- **Backups** were reported as failed, and imports and cleanups refused to start, when a file in the backup folder had a
+  name Windows' older character set can't hold (for example Cyrillic on a Western system).
+- One entry without a name and an id no longer keeps all ListenBrainz **loved tracks** from updating.
+- **Import from Playcount 2003** skipped tracks whose first play was dated after the last one. The two dates are now
+  swapped and the plays kept.
+
+## [0.31.2] - 2026-12-21
+
+### Fixed
+
+- **Editing tags** while Last.fm numbers were being fetched could leave the plays under the old tags. Imports and a
+  record key change could be refused for the same reason ("Records changed during the preview").
+- **Import from Enhanced Playback Statistics** no longer stops when Last.fm answers for one of its tracks while the
+  preview is open. That track keeps the numbers from Last.fm.
+- **Apply** and **Sign in** on the Last.fm page no longer drop the lookups and Love / Unlove still waiting, unless the
+  user name or API key changed.
+- **Import from CSV** left out tracks with more than 1,560 dated plays, even from a file no spreadsheet had touched.
+
 ## [0.31.1] - 2026-12-21
 
 ### Fixed

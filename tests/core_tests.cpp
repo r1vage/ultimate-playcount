@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <tuple>
 
 #include "../src/import_core.h"
 #include "../src/lastfm_core.h"
@@ -248,6 +249,12 @@ static void test_time_format() {
     CHECK(upc::format_ago2(now - 3 * 86400, now) == "3d");
     CHECK(upc::format_ago2(now - 10 * 86400, now) == "1w 3d");
     CHECK(upc::format_ago2(now - 400 * 86400, now) == "1y 1m 5d");
+    // Saturday and Sunday evening at UTC+12 / +13, with the clocks changed in between.
+    _putenv_s("TZ", "NZS-12NZD");
+    _tzset();
+    CHECK(upc::format_ago2(1772870400, 1772953200) == "Yesterday");
+    _putenv_s("TZ", "");
+    _tzset();
     CHECK(upc::format_date(0).size() == 19);
 }
 
@@ -467,6 +474,12 @@ static void test_lastfm_signed_calls() {
     CHECK(!upc::parse_call("", "").error.empty() && !upc::parse_call(R"({"x":1})", "$.token").error.empty());
 }
 
+// One mark, confirmed by ListenBrainz at once.
+static void mark(upc::store& s, const std::string& artist, const std::string& title, const std::string& mbid, int score) {
+    s.queue_love({{artist, title, mbid, score}});
+    CHECK(s.finish_love(s.pending_loves().back()));
+}
+
 static void test_listenbrainz_loved() {
     const auto f = upc::parse_feedback(R"({"count":3,"total_count":3,"feedback":[
         {"recording_mbid":"id-1","score":1,"track_metadata":{"artist_name":"Muse","track_name":"Hysteria"}},
@@ -478,6 +491,10 @@ static void test_listenbrainz_loved() {
     CHECK(top.error.empty() && top.total == 2612 && top.newest == 1797510464);
     CHECK(upc::parse_feedback(R"({"total_count":0,"feedback":[]})").newest == 0);
     CHECK(f.items[2].mbid == "id-3" && f.items[2].artist.empty());
+    // An entry without an id and a name is left out, the others still count.
+    const auto odd = upc::parse_feedback(R"({"total_count":2,"feedback":[{"score":1,"recording_mbid":null},
+        {"score":1,"recording_mbid":"id-1"}]})");
+    CHECK(odd.error.empty() && odd.raw_count == 2 && odd.items.size() == 1 && odd.items[0].mbid == "id-1");
     CHECK(upc::parse_feedback(R"({"code":404,"error":"Cannot find user: x"})").error_code == 404);
     CHECK(!upc::parse_feedback("<html>").error.empty());
 
@@ -490,7 +507,11 @@ static void test_listenbrainz_loved() {
     CHECK(!upc::listens_missing(99, 100, gap) && gap == 0);
     const std::string id = "40313583-d07e-4ed3-a2db-1a6d3f63906e";
     CHECK(upc::is_mbid(id) && !upc::is_mbid("\"},x") && !upc::is_mbid(""));
-    CHECK(upc::parse_lookup("{\"recording_mbid\":\"" + id + "\"}") == id && upc::parse_lookup("{}").empty());
+    CHECK(upc::parse_lookup("{\"recording_mbid\":\"" + id + "\"}") == id && upc::parse_lookup("{}") == "");
+    // An error reply doesn't say the track is unknown.
+    for (const char* reply : {R"({"code":429,"error":"Too many requests"})", "<html>", "", "null"})
+        CHECK(!upc::parse_lookup(reply));
+    CHECK(upc::parse_listens(R"({"code":404,"error":"Cannot find user: x"})").error == "Cannot find user: x");
     CHECK(upc::feedback_body(id, 0) == "{\"recording_mbid\":\"" + id + "\",\"score\":0}");
     CHECK(upc::feedback_body(id, -1) == "{\"recording_mbid\":\"" + id + "\",\"score\":-1}");
     CHECK(upc::feedback_url("u", -1, 1000, 0).find("score=-1&") != std::string::npos);
@@ -507,30 +528,28 @@ static void test_listenbrainz_loved() {
         CHECK(s.lb_score({muse}) == 1 && s.lb_score({}, "id-3") == 1 && !s.lb_score({upc::match_key("", "")}));
         CHECK(s.lb_score({bad}) == -1 && s.lb_score({}, "id-h") == -1);
         CHECK(s.set_loved(f.items, {}) && !s.lb_score({bad})); // a hate taken back on ListenBrainz goes here too
-        s.mark_loved(bad, "id-h", -1);
-        s.mark_loved(bad, "id-h", 1); // one mark per track: love replaces hate
+        mark(s, "Bad", "Song", "id-h", -1);
+        mark(s, "Bad", "Song", "id-h", 1); // one mark per track: love replaces hate
         CHECK(s.lb_score({bad}, "id-h") == 1);
-        s.mark_loved(bad, "id-h", 0);
+        mark(s, "Bad", "Song", "id-h", 0);
         CHECK(!s.lb_score({bad}, "id-h"));
-        s.mark_loved(muse, "id-1", 0);
+        mark(s, "Muse", "Hysteria", "id-1", 0);
         CHECK(!s.lb_score({muse}, "id-1"));
-        s.mark_loved(muse, "id-9", 1);
+        mark(s, "Muse", "Hysteria", "id-9", 1);
 
         // Offline: shown at once, kept over what ListenBrainz still says, and the last switch wins.
         const upc::pending_love off{"Muse", "Hysteria", "", 0}, on{"A", "New", "", 1}, hate{"Bad", "Song", "", -1};
-        s.queue_love(off);
-        s.queue_love(on);
-        s.queue_love(hate);
+        s.queue_love({off, on, hate});
         s.set_loved(f.items, {});
         CHECK(!s.lb_score({muse}) && s.lb_score({upc::match_key("A", "New")}) == 1 && s.lb_score({bad}) == -1);
         CHECK(s.pending_loves().size() == 3);
         const auto previous = s.pending_loves().front();
-        s.queue_love({"Muse", "Hysteria", "", 1});
+        s.queue_love({{"Muse", "Hysteria", "", 1}});
         CHECK(!s.finish_love(previous) && s.lb_score({muse}) == 1);
         for (const auto& p : s.pending_loves()) CHECK(s.finish_love(p));
         CHECK(s.pending_loves().empty());
-        s.mark_loved(muse, "id-9", 1);
-        s.mark_loved(bad, "id-h", -1);
+        mark(s, "Muse", "Hysteria", "id-9", 1);
+        mark(s, "Bad", "Song", "id-h", -1);
         std::vector<upc::lastfm_row> added;
         CHECK(s.add_listens({{"Muse", "Hysteria", "Absolution", "", 1}, {"muse", "Uprising", "", "", 2}}, &added) == 2);
         CHECK(added.size() == 2 && s.artist_listens("MUSE") == 2 && s.album_listens("Muse", "absolution") == 1);
@@ -539,7 +558,7 @@ static void test_listenbrainz_loved() {
         const auto cover = upc::match_key("Cover Band", "Old Song (The Originals)");
         s.add_listens({{"Cover Band", "Old Song (The Originals)", "", "id-c", 3}});
         CHECK(!s.lb_score({cover}) && s.listen_mbid({cover}) == "id-c");
-        s.mark_loved(upc::match_key("Cover Band", "Old Song"), "id-c", 1);
+        mark(s, "Cover Band", "Old Song", "id-c", 1);
         CHECK(s.lb_score({cover}) == 1);
         // The same recording heard under its plain name counts for the suffixed one too.
         s.add_listens({{"Cover Band", "Old Song", "", "id-c", 4}});
@@ -617,6 +636,15 @@ static void test_read_playcount2003() {
     sqlite3_close(db);
     const auto unsupported = upc::read_playcount2003(path.string());
     CHECK(unsupported.unsupported_ratings == 2 && unsupported.invalid == 0);
+    // First played after last played (the clock was wrong once): the dates are swapped, the 57 plays kept.
+    sqlite3_open(path.string().c_str(), &db);
+    sqlite3_exec(db, "UPDATE metadb_index_BE36C585_58CE_4465_9825_F2CA30CCEEED_data "
+                     "SET value=X'88130000E8030000010000003900000004000000F4010000' WHERE key=7", nullptr, nullptr, nullptr);
+    sqlite3_close(db);
+    const auto swapped = upc::read_playcount2003(path.string());
+    CHECK(swapped.invalid == 0 && swapped.rows.size() == 2);
+    for (auto& r : swapped.rows)
+        CHECK(r.rec.first_played == 1000 && r.rec.last_played == 5000 && r.rec.playcount == 57);
     upc::record rated;
     rated.rating = 3;
     CHECK(!unsupported.rows.empty() && upc::replace_stats(rated, unsupported.rows.front().rec).rating == 3);
@@ -793,7 +821,7 @@ static void test_lastfm_store() {
         s.add_if_missing("e", plays(0));
         CHECK(s.get("a")->playcount == 1 && s.get("e"));
         threw = false;
-        try { s.put_lastfm_tracks({{"a", t}, {"nobody", t}}); } catch (const std::runtime_error&) { threw = true; }
+        try { s.put_many({}, {}, {}, {}, {}, {}, {}, {{"a", t}, {"nobody", t}}); } catch (const std::runtime_error&) { threw = true; }
         CHECK(threw && !s.get_lastfm_track("a")); // one in the batch fails: none is stored
         s.put_lastfm_track("a", t);
         auto got = s.get_lastfm_track("a");
@@ -1091,6 +1119,11 @@ static void test_csv() {
     CHECK(f.errors.size() == 7 && f.errors[3].find("expected 2026-10-16T11:05:09Z") != std::string::npos);
     f = upc::parse_records_csv("key,plays\na,\"" + std::string(32767, 'x') + "\"\n");
     CHECK(f.rows.empty() && f.errors.size() == 1 && f.errors[0].find("32,767") != std::string::npos);
+    // A longer history that no spreadsheet cut comes back whole.
+    upc::csv_row most{"most", plays(1600), {}};
+    for (int i = 0; i < 1600; ++i) most.plays.push_back(1700000000 + i * 1000);
+    f = upc::parse_records_csv(upc::records_csv({most}, "UTC+00:00"));
+    CHECK(f.errors.empty() && f.rows.size() == 1 && f.rows[0].plays == most.plays);
     bool threw = false;
     try { upc::parse_records_csv("artist,title\nx,y\n"); } catch (const std::runtime_error&) { threw = true; }
     CHECK(threw);
@@ -1219,7 +1252,8 @@ void storage(const std::string& dir) {
     store s;
     s.open(":memory:");
     s.put_many({{"A",{}},{"B",{}}});
-    s.put_lastfm_tracks({{"A",{1,false,10,{10}}},{"B",{1,true,20,{20}}}});
+    s.put_lastfm_track("A", {1,false,10,{10}});
+    s.put_lastfm_track("B", {1,true,20,{20}});
     const Moves mergeKeys{{"A","B"}};
     const auto changes = rekey(s.all(), mergeKeys);
     s.put_many(changes.puts, changes.removes, mergeKeys);
@@ -1267,13 +1301,14 @@ void storage(const std::string& dir) {
 
     const auto queue = dir + "/queue";
     s.open(queue);
-    sql(queue, "CREATE TRIGGER refuse BEFORE INSERT ON lb_pending BEGIN SELECT RAISE(ABORT,'test failure'); END");
+    sql(queue, "CREATE TRIGGER refuse BEFORE INSERT ON lb_pending WHEN NEW.track='T2' BEGIN "
+               "SELECT RAISE(ABORT,'test failure'); END");
     bool refused = false;
-    try { s.queue_love({"A","T","",1}); } catch (const std::runtime_error&) { refused = true; }
+    try { s.queue_love({{"A","T","",1}, {"A","T2","",1}}); } catch (const std::runtime_error&) { refused = true; }
     s.close();
     s.open(queue);
     check(refused && s.pending_loves().empty() && !s.lb_score({match_key("A","T")}),
-          "Failed queue insert also rolls back the optimistic mark");
+          "Failed queue insert also rolls back the optimistic marks, the earlier tracks' too");
 }
 
 void feedback_and_sync() {
@@ -1285,12 +1320,12 @@ void feedback_and_sync() {
     s.set_loved({{"A","T","",x}}, {{"A","T","",y}});
     check(s.lb_score({},y) == -1, "The hated recording exists by ID");
     check(s.lb_score({key},y) == -1, "Exact hate wins over another recording's name");
-    s.mark_loved(key,x,0);
+    mark(s, "A", "T", x, 0);
     check(s.lb_score({},y) == -1, "Clearing one ID preserves the other");
     const pending_love first{"A","T",x,1};
-    s.queue_love(first);
+    s.queue_love({first});
     const auto old = s.pending_loves().front();
-    s.queue_love({"A","T",y,1});
+    s.queue_love({{"A","T",y,1}});
     check(s.pending_loves().size() == 2, "Two distinct recordings can wait independently");
     check(s.finish_love(old), "Exact ID acknowledgement succeeds");
     const auto pending = s.pending_loves();
@@ -1309,6 +1344,34 @@ void feedback_and_sync() {
     bool stale = false;
     try { s.apply_listens(remote, preview); } catch (const std::runtime_error&) { stale = true; }
     check(stale && s.listens_total() == 5 && s.listens_latest() == 14, "Stale preview cannot delete a new listen");
+}
+
+// A correction changes the loaded copy in place: it must end up as a fresh load of the file would.
+void corrected_listens(const std::string& path) {
+    store s;
+    s.open(path);
+    s.add_listens({{"A","T","one","x",10}, {"A","T","one","",20}, {"A","T","","x",30}, {"B","T","two","x",20}, {"D","T","","p",50}});
+    std::vector<lastfm_row> corrected;
+    // An id replaced, a release and an id at once, a release, no change, a new listen corrected in the same call.
+    const auto fresh = s.add_listens({{"A","T","one","y",10}, {"a","t","new","x",20}, {"A","T","new","",30}, {"B","T","two","x",20},
+                                      {"D","T","","q",50}, {"C","T","","",40}, {"C","T","three","z",40}}, nullptr, &corrected);
+    CHECK(fresh == 1 && corrected.size() == 10 && corrected[0].mbid == "y" && corrected[1].mbid == "x");
+    CHECK(s.album_listens("A","one") == 1 && s.album_listens("A","new") == 2 && s.album_listens("C","three") == 1);
+    CHECK(s.listen_times({},"x") == Dates({20,30}) && s.listen_times({},"y") == Dates{10} && s.listen_times({},"p").empty());
+    CHECK(s.listen_mbid({match_key("D","T")}) == "q" && !s.listen_mbid({match_key("A","T")}));
+    auto state = [&] {
+        std::vector<std::string> ids;
+        for (auto artist : {"A", "B", "C", "D"}) ids.push_back(s.listen_mbid({match_key(artist,"T")}).value_or("several"));
+        std::vector<size_t> counts{s.listens_total(), s.artist_listens("A"), s.album_listens("A","one"), s.album_listens("A","new"),
+                                   s.album_listens("B","two"), s.album_listens("C","three")};
+        std::vector<Dates> times{s.listen_times({match_key("A","T")})};
+        for (auto id : {"x", "y", "z", "p", "q"}) times.push_back(s.listen_times({}, id));
+        return std::make_tuple(ids, counts, times, s.listens_latest());
+    };
+    const auto live = state();
+    s.close();
+    s.open(path);
+    check(live == state(), "Corrected listens match a fresh load");
 }
 
 void parsers_and_clock() {
@@ -1378,10 +1441,22 @@ void extra(const std::string& dir) {
     s.put_many({{"A",newer}}, {}, {}, {}, {}, s.revision(), "pattern", {{"A",{1,false,10,{10}}}});
     CHECK(s.get_meta("key_pattern") == "pattern");
     CHECK(s.set_lastfm_loved("A", true) && s.get_lastfm_track("A")->times == Dates{10});
+    // A Last.fm lookup in the background (a new record, then its numbers) doesn't refuse a tag edit or an import
+    // under way, and the numbers it brought stay.
+    s.put_many({{"old", newer}}, {}, {}, {{"old", 900}});
+    const auto during = s.revision();
+    s.add_if_missing("looked up", {});
+    s.put_lastfm_track("looked up", {3, false, 50, {50}});
+    s.put_many({{"new", newer}}, {"old"}, {{"old", "new"}}, {}, {}, during);
+    CHECK(!s.get("old") && s.get("new")->playcount == 6 && s.play_times("new") == Dates{900});
+    s.put_many({{"looked up", newer}}, {}, {}, {}, {}, s.revision(), {},
+               {{"looked up", {1, false, 0, {10}}}, {"new", {2, false, 0, {20}}}});
+    CHECK(s.get("looked up")->playcount == 6 && s.get_lastfm_track("looked up")->times == Dates{50});
+    CHECK(s.get_lastfm_track("new")->times == Dates{20});
     s.bind_account(true, "A", false);
-    s.queue_love({"A","T","id",1});
+    s.queue_love({{"A","T","id",1}});
     auto pending = s.pending_loves().front();
-    s.queue_love({"A","T","id",1});
+    s.queue_love({{"A","T","id",1}});
     CHECK(!s.finish_love(pending));
     s.add_listens({{"A","T","","id",30}});
     s.bind_account(true, "B", true);
@@ -1415,6 +1490,7 @@ void run() {
     if (!std::filesystem::create_directory(dir)) throw std::runtime_error("Need a fresh test directory");
     storage(dir);
     feedback_and_sync();
+    corrected_listens(dir + "/corrected");
     parsers_and_clock();
     extra(dir);
     std::filesystem::remove_all(dir);

@@ -19,37 +19,20 @@
 #include <tuple>
 #include <unordered_set>
 
-#include "../third_party/sqlite/sqlite3.h"
+#include "sql_util.h"
 
 namespace upc {
 
-namespace {
-
-struct statement {
-    sqlite3_stmt* s = nullptr;
-    statement(sqlite3* db, const char* sql) {
-        if (sqlite3_prepare_v2(db, sql, -1, &s, nullptr) != SQLITE_OK)
-            throw std::runtime_error(std::string("SQLite prepare failed: ") + sqlite3_errmsg(db));
+template <typename F> void store::transaction(F work) {
+    exec("BEGIN");
+    try {
+        work();
+        exec("COMMIT");
+    } catch (...) {
+        sqlite3_exec(m_db, "ROLLBACK", nullptr, nullptr, nullptr);
+        throw;
     }
-    void run() {
-        const int rc = sqlite3_step(s);
-        sqlite3_reset(s);
-        if (rc != SQLITE_DONE) throw std::runtime_error(std::string("SQLite write failed: ") + sqlite3_errmsg(sqlite3_db_handle(s)));
-    }
-    bool next() {
-        const int rc = sqlite3_step(s);
-        if (rc != SQLITE_ROW && rc != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(sqlite3_db_handle(s)));
-        return rc == SQLITE_ROW;
-    }
-    ~statement() { sqlite3_finalize(s); }
-};
-
-std::string column_text(sqlite3_stmt* s, int col) {
-    const auto* p = sqlite3_column_text(s, col);
-    return p ? reinterpret_cast<const char*>(p) : "";
 }
-
-} // namespace
 
 void store::open(const std::string& utf8_path) {
     std::lock_guard lock(m_lock);
@@ -158,8 +141,7 @@ void store::open(const std::string& utf8_path) {
         ++m_listen_revision;
         statement q(m_db, "SELECT key,first_played,last_played,added,playcount,rating,loved,artist,title,album,path,"
                           "subsong FROM records");
-        int rc;
-        while ((rc = sqlite3_step(q.s)) == SQLITE_ROW) {
+        while (q.next()) {
             record r;
             r.first_played = sqlite3_column_int64(q.s, 1);
             r.last_played = sqlite3_column_int64(q.s, 2);
@@ -167,14 +149,13 @@ void store::open(const std::string& utf8_path) {
             r.playcount = static_cast<uint32_t>(sqlite3_column_int64(q.s, 4));
             r.rating = static_cast<uint32_t>(sqlite3_column_int64(q.s, 5));
             r.loved = sqlite3_column_int(q.s, 6);
-            r.artist = column_text(q.s, 7);
-            r.title = column_text(q.s, 8);
-            r.album = column_text(q.s, 9);
-            r.path = column_text(q.s, 10);
+            r.artist = text(q.s, 7);
+            r.title = text(q.s, 8);
+            r.album = text(q.s, 9);
+            r.path = text(q.s, 10);
             r.subsong = static_cast<uint32_t>(sqlite3_column_int64(q.s, 11));
-            m_records.emplace(column_text(q.s, 0), std::move(r));
+            m_records.emplace(text(q.s, 0), std::move(r));
         }
-        if (rc != SQLITE_DONE) throw std::runtime_error(std::string("SQLite read failed: ") + sqlite3_errmsg(m_db));
         load_plays();
         load_skips();
         load_lastfm();
@@ -182,28 +163,18 @@ void store::open(const std::string& utf8_path) {
         load_loved();
     } catch (...) {
         sqlite3_exec(m_db, "ROLLBACK", nullptr, nullptr, nullptr);
-        sqlite3_close(m_db);
-        m_db = nullptr;
-        m_records.clear();
-        m_plays.clear();
-        m_skips.clear();
-        m_lastfm.clear();
-        m_listens.clear();
-        m_listens_mbid.clear();
-        m_listen_ids.clear();
-        m_artist_listens.clear();
-        m_album_listens.clear();
-        m_loved.clear();
-        m_loved_mbid.clear();
-        m_hated.clear();
-        m_hated_mbid.clear();
+        reset();
         throw;
     }
 }
 
 void store::close() {
     std::lock_guard lock(m_lock);
-    if (m_db) sqlite3_close(m_db);
+    reset();
+}
+
+void store::reset() {
+    sqlite3_close(m_db);
     m_db = nullptr;
     m_records.clear();
     m_plays.clear();
@@ -315,11 +286,10 @@ void store::put_many(const std::vector<std::pair<std::string, record>>& recs, co
                      const std::vector<std::pair<std::string, int64_t>>& new_plays,
                      const std::vector<std::pair<std::string, int64_t>>& new_skips,
                      std::optional<uint64_t> expected, const std::string& pattern,
-                     const std::vector<std::pair<std::string, lastfm_track>>& snapshots, bool* committed,
+                     std::vector<std::pair<std::string, lastfm_track>> snapshots, bool* committed,
                      const std::vector<std::string>& clear_plays) {
     std::lock_guard lock(m_lock);
-    for (const auto& pair : snapshots)
-        if (m_lastfm.count(pair.first)) throw std::runtime_error("Last.fm updated during import. Review the changes again.");
+    std::erase_if(snapshots, [&](const auto& pair) { return m_lastfm.count(pair.first) > 0; });
     if (expected && *expected != m_revision)
         throw std::runtime_error("Records changed during the preview. Please review the changes again.");
     for (const auto& pair : recs)
@@ -330,13 +300,7 @@ void store::put_many(const std::vector<std::pair<std::string, record>>& recs, co
     for (auto& key : removes)
         if (!put_keys.count(key)) gone.insert(key);
 
-    auto step = [&](sqlite3_stmt* q) {
-        if (sqlite3_step(q) != SQLITE_DONE)
-            throw std::runtime_error(std::string("SQLite write failed: ") + sqlite3_errmsg(m_db));
-        sqlite3_reset(q);
-    };
-    exec("BEGIN");
-    try {
+    transaction([&] {
         // Prepared once per batch: a library-sized batch is tens of thousands of rows.
         // An upsert, not INSERT OR REPLACE: a replace would delete the row and give it a new id.
         statement ins(m_db, "INSERT INTO records "
@@ -357,34 +321,28 @@ void store::put_many(const std::vector<std::pair<std::string, record>>& recs, co
         statement del_lf(m_db, "DELETE FROM lastfm_tracks WHERE rec = (SELECT id FROM records WHERE key = ?1)");
         statement del(m_db, "DELETE FROM records WHERE key = ?1");
         for (auto& key : gone) {
-            for (auto* q : {del_plays.s, del_skips.s, del_lf_plays.s, del_lf.s}) {
-                sqlite3_bind_text(q, 1, key.c_str(), -1, SQLITE_TRANSIENT);
-                step(q);
+            for (auto* q : {&del_plays, &del_skips, &del_lf_plays, &del_lf, &del}) {
+                sqlite3_bind_text(q->s, 1, key.c_str(), -1, SQLITE_TRANSIENT);
+                q->run();
             }
-            sqlite3_bind_text(del.s, 1, key.c_str(), -1, SQLITE_TRANSIENT);
-            step(del.s);
         }
         for (auto& key : clear_plays) {
             sqlite3_bind_text(del_plays.s, 1, key.c_str(), -1, SQLITE_TRANSIENT);
-            step(del_plays.s);
+            del_plays.run();
         }
         statement add_play(m_db, "INSERT INTO plays (rec, played_at) SELECT id, ?2 FROM records WHERE key = ?1");
         for (auto& [key, at] : new_plays) {
             sqlite3_bind_text(add_play.s, 1, key.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_int64(add_play.s, 2, at);
-            step(add_play.s);
+            add_play.run();
         }
         statement add_skip(m_db, "INSERT INTO skips (rec, skipped_at) SELECT id, ?2 FROM records WHERE key = ?1");
         for (auto& [key, at] : new_skips) {
             sqlite3_bind_text(add_skip.s, 1, key.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_int64(add_skip.s, 2, at);
-            step(add_skip.s);
+            add_skip.run();
         }
-        exec("COMMIT");
-    } catch (...) {
-        sqlite3_exec(m_db, "ROLLBACK", nullptr, nullptr, nullptr);
-        throw;
-    }
+    });
     if (committed) *committed = true;
     ++m_revision;
     cache_snapshots(snapshots);
@@ -424,7 +382,7 @@ void store::add_if_missing(const std::string& key, const record& rec) {
                         "(key,first_played,last_played,added,playcount,rating,loved,artist,title,album,path,subsong) "
                         "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)");
     write_row(ins.s, key, rec);
-    ++m_revision;
+    // m_revision stays: a new record without numbers can't make a preview or a tag edit under way stale.
     m_records.emplace(key, rec);
 }
 
@@ -435,22 +393,20 @@ void store::reload_history(const std::unordered_set<std::string>& keys) {
     statement lf(m_db, (std::string("SELECT playcount, loved, fetched_at FROM lastfm_tracks WHERE rec = ") + by_key).c_str());
     statement lf_plays(m_db, (std::string("SELECT played_at FROM lastfm_track_plays WHERE rec = ") + by_key +
                               " ORDER BY played_at").c_str());
-    auto read_times = [&](sqlite3_stmt* q, const std::string& key, std::vector<int64_t>& out) {
-        sqlite3_bind_text(q, 1, key.c_str(), -1, SQLITE_TRANSIENT);
-        int rc;
-        while ((rc = sqlite3_step(q)) == SQLITE_ROW) out.push_back(sqlite3_column_int64(q, 0));
-        sqlite3_reset(q);
-        if (rc != SQLITE_DONE) throw std::runtime_error(std::string("SQLite read failed: ") + sqlite3_errmsg(m_db));
+    auto read_times = [&](statement& q, const std::string& key, std::vector<int64_t>& out) {
+        sqlite3_bind_text(q.s, 1, key.c_str(), -1, SQLITE_TRANSIENT);
+        while (q.next()) out.push_back(sqlite3_column_int64(q.s, 0));
+        sqlite3_reset(q.s);
     };
     for (auto& key : keys) {
         m_plays.erase(key);
         m_skips.erase(key);
         m_lastfm.erase(key);
         std::vector<int64_t> times;
-        read_times(plays.s, key, times);
+        read_times(plays, key, times);
         if (!times.empty()) m_plays[key] = std::move(times);
         times.clear();
-        read_times(skips.s, key, times);
+        read_times(skips, key, times);
         if (!times.empty()) m_skips[key] = std::move(times);
         sqlite3_bind_text(lf.s, 1, key.c_str(), -1, SQLITE_TRANSIENT);
         if (lf.next()) {
@@ -459,7 +415,7 @@ void store::reload_history(const std::unordered_set<std::string>& keys) {
             t.loved = sqlite3_column_int(lf.s, 1) != 0;
             t.fetched_at = sqlite3_column_int64(lf.s, 2);
             sqlite3_reset(lf.s);
-            read_times(lf_plays.s, key, t.times);
+            read_times(lf_plays, key, t.times);
             m_lastfm.emplace(key, std::move(t));
         } else {
             sqlite3_reset(lf.s);
@@ -470,9 +426,7 @@ void store::reload_history(const std::unordered_set<std::string>& keys) {
 void store::load_skips() {
     m_skips.clear();
     statement q(m_db, "SELECT r.key, s.skipped_at FROM skips s JOIN records r ON r.id = s.rec ORDER BY r.key, s.skipped_at");
-    int rc;
-    while ((rc = sqlite3_step(q.s)) == SQLITE_ROW) m_skips[column_text(q.s, 0)].push_back(sqlite3_column_int64(q.s, 1));
-    if (rc != SQLITE_DONE) throw std::runtime_error(std::string("SQLite read failed: ") + sqlite3_errmsg(m_db));
+    while (q.next()) m_skips[text(q.s, 0)].push_back(sqlite3_column_int64(q.s, 1));
 }
 
 size_t store::skip_count(const std::string& key) const {
@@ -490,9 +444,7 @@ int64_t store::last_skip(const std::string& key) const {
 void store::load_plays() {
     m_plays.clear();
     statement q(m_db, "SELECT r.key, p.played_at FROM plays p JOIN records r ON r.id = p.rec ORDER BY r.key, p.played_at");
-    int rc;
-    while ((rc = sqlite3_step(q.s)) == SQLITE_ROW) m_plays[column_text(q.s, 0)].push_back(sqlite3_column_int64(q.s, 1));
-    if (rc != SQLITE_DONE) throw std::runtime_error(std::string("SQLite read failed: ") + sqlite3_errmsg(m_db));
+    while (q.next()) m_plays[text(q.s, 0)].push_back(sqlite3_column_int64(q.s, 1));
 }
 
 void store::load_lastfm() {
@@ -505,16 +457,14 @@ void store::load_lastfm() {
             t.playcount = static_cast<uint32_t>(sqlite3_column_int64(q.s, 1));
             t.loved = sqlite3_column_int(q.s, 2) != 0;
             t.fetched_at = sqlite3_column_int64(q.s, 3);
-            m_lastfm.emplace(column_text(q.s, 0), std::move(t));
+            m_lastfm.emplace(text(q.s, 0), std::move(t));
         }
     }
     statement q(m_db, "SELECT r.key, p.played_at FROM lastfm_track_plays p JOIN records r ON r.id = p.rec "
                       "ORDER BY r.key, p.played_at");
-    int rc;
-    while ((rc = sqlite3_step(q.s)) == SQLITE_ROW)
-        if (auto it = m_lastfm.find(column_text(q.s, 0)); it != m_lastfm.end())
+    while (q.next())
+        if (auto it = m_lastfm.find(text(q.s, 0)); it != m_lastfm.end())
             it->second.times.push_back(sqlite3_column_int64(q.s, 1));
-    if (rc != SQLITE_DONE) throw std::runtime_error(std::string("SQLite read failed: ") + sqlite3_errmsg(m_db));
 }
 
 namespace {
@@ -573,7 +523,7 @@ void store::migrate_names() {
         statement keys(m_db, "SELECT mkey FROM listens UNION SELECT mkey FROM lb_loved UNION SELECT mkey FROM pending_old");
         statement add(m_db, "INSERT INTO folded VALUES(?, ?)");
         while (keys.next()) {
-            const auto key = column_text(keys.s, 0);
+            const auto key = text(keys.s, 0);
             sqlite3_bind_text(add.s, 1, key.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(add.s, 2, fold_name(key).c_str(), -1, SQLITE_TRANSIENT);
             add.run();
@@ -603,18 +553,13 @@ void store::migrate_names() {
 void store::bind_account(bool lb, const std::string& user, bool clear) {
     std::lock_guard lock(m_lock);
     if (!m_db || user.empty()) throw std::runtime_error("Missing database or account");
-    exec("BEGIN");
-    try {
+    transaction([&] {
         if (clear) {
             if (lb) exec("DELETE FROM listens; DELETE FROM lb_loved; DELETE FROM lb_pending");
             else exec("DELETE FROM lastfm_tracks; DELETE FROM lastfm_track_plays");
         }
         write_meta(lb ? "lb_user" : "lf_user", user);
-        exec("COMMIT");
-    } catch (...) {
-        sqlite3_exec(m_db, "ROLLBACK", nullptr, nullptr, nullptr);
-        throw;
-    }
+    });
     ++m_revision;
     if (!clear) return;
     if (lb) {
@@ -628,25 +573,16 @@ std::string match_key(const std::string& artist, const std::string& title) {
     return fold_name(artist) + '\x1f' + fold_name(title);
 }
 
-void store::put_lastfm_tracks(const std::vector<std::pair<std::string, lastfm_track>>& tracks) {
+void store::put_lastfm_track(const std::string& key, const lastfm_track& t) {
     std::lock_guard lock(m_lock);
-    exec("BEGIN");
-    try {
+    const std::vector<std::pair<std::string, lastfm_track>> tracks{{key, t}};
+    transaction([&] {
         write_snapshots(tracks);
-        exec("COMMIT");
-    } catch (...) {
-        sqlite3_exec(m_db, "ROLLBACK", nullptr, nullptr, nullptr);
-        throw;
-    }
+    });
     cache_snapshots(tracks);
 }
 
 void store::write_snapshots(const std::vector<std::pair<std::string, lastfm_track>>& tracks) {
-    auto step = [&](sqlite3_stmt* q) {
-        if (sqlite3_step(q) != SQLITE_DONE)
-            throw std::runtime_error(std::string("SQLite write failed: ") + sqlite3_errmsg(m_db));
-        sqlite3_reset(q);
-    };
     statement id(m_db, "SELECT id FROM records WHERE key = ?");
     statement ins(m_db, "INSERT OR REPLACE INTO lastfm_tracks (rec,playcount,loved,fetched_at) VALUES (?,?,?,?)");
     statement del(m_db, "DELETE FROM lastfm_track_plays WHERE rec = ?");
@@ -660,13 +596,13 @@ void store::write_snapshots(const std::vector<std::pair<std::string, lastfm_trac
         sqlite3_bind_int64(ins.s, 2, t.playcount);
         sqlite3_bind_int(ins.s, 3, t.loved ? 1 : 0);
         sqlite3_bind_int64(ins.s, 4, t.fetched_at);
-        step(ins.s);
+        ins.run();
         sqlite3_bind_int64(del.s, 1, rec);
-        step(del.s);
+        del.run();
         for (const auto at : t.times) {
             sqlite3_bind_int64(add.s, 1, rec);
             sqlite3_bind_int64(add.s, 2, at);
-            step(add.s);
+            add.run();
         }
     }
 }
@@ -712,22 +648,15 @@ bool store::set_lastfm_loved(const std::string& key, bool loved) {
 
 void store::forget_lastfm(const std::vector<std::string>& keys) {
     std::lock_guard lock(m_lock);
-    exec("BEGIN");
-    try {
+    transaction([&] {
         statement a(m_db, "DELETE FROM lastfm_track_plays WHERE rec = (SELECT id FROM records WHERE key = ?1)");
         statement b(m_db, "DELETE FROM lastfm_tracks WHERE rec = (SELECT id FROM records WHERE key = ?1)");
         for (auto& key : keys)
-            for (auto* q : {a.s, b.s}) {
-                sqlite3_bind_text(q, 1, key.c_str(), -1, SQLITE_TRANSIENT);
-                if (sqlite3_step(q) != SQLITE_DONE)
-                    throw std::runtime_error(std::string("SQLite write failed: ") + sqlite3_errmsg(m_db));
-                sqlite3_reset(q);
+            for (auto* q : {&a, &b}) {
+                sqlite3_bind_text(q->s, 1, key.c_str(), -1, SQLITE_TRANSIENT);
+                q->run();
             }
-        exec("COMMIT");
-    } catch (...) {
-        sqlite3_exec(m_db, "ROLLBACK", nullptr, nullptr, nullptr);
-        throw;
-    }
+    });
     ++m_revision;
     for (auto& key : keys) m_lastfm.erase(key);
 }
@@ -741,19 +670,17 @@ void store::load_listens() {
     m_artist_listens.clear();
     m_album_listens.clear();
     statement q(m_db, "SELECT mkey, played_at, mbid, artist, release FROM listens ORDER BY mkey, played_at");
-    int rc;
-    while ((rc = sqlite3_step(q.s)) == SQLITE_ROW) {
+    while (q.next()) {
         const int64_t at = sqlite3_column_int64(q.s, 1);
-        m_listens[column_text(q.s, 0)].push_back(at);
-        if (const auto mbid = column_text(q.s, 2); !mbid.empty()) {
+        m_listens[text(q.s, 0)].push_back(at);
+        if (const auto mbid = text(q.s, 2); !mbid.empty()) {
             m_listens_mbid[mbid].push_back(at);
-            m_listen_ids[column_text(q.s, 0)].insert(mbid);
+            m_listen_ids[text(q.s, 0)].insert(mbid);
         }
-        count_listen(column_text(q.s, 3), column_text(q.s, 4));
+        count_listen(text(q.s, 3), text(q.s, 4));
         ++m_listens_total;
         m_listens_latest = (std::max)(m_listens_latest, at);
     }
-    if (rc != SQLITE_DONE) throw std::runtime_error(std::string("SQLite read failed: ") + sqlite3_errmsg(m_db));
     for (auto& [mbid, times] : m_listens_mbid) std::sort(times.begin(), times.end());
 }
 
@@ -781,25 +708,22 @@ void store::load_loved() {
     m_hated_mbid.clear();
     m_feedback_ids.clear();
     statement q(m_db, "SELECT mkey, mbid, score FROM lb_loved");
-    int rc;
-    while ((rc = sqlite3_step(q.s)) == SQLITE_ROW) {
-        const auto key = column_text(q.s, 0), id = column_text(q.s, 1);
+    while (q.next()) {
+        const auto key = text(q.s, 0), id = text(q.s, 1);
         if (!key.empty() && !id.empty()) {
             auto [it, first] = m_feedback_ids.emplace(key, id);
             if (!first && it->second != id) it->second.clear();
         }
         const bool hated = sqlite3_column_int(q.s, 2) < 0;
-        if (auto key = column_text(q.s, 0); !key.empty()) (hated ? m_hated : m_loved).insert(std::move(key));
-        if (auto mbid = column_text(q.s, 1); !mbid.empty()) (hated ? m_hated_mbid : m_loved_mbid).insert(std::move(mbid));
+        if (!key.empty()) (hated ? m_hated : m_loved).insert(key);
+        if (!id.empty()) (hated ? m_hated_mbid : m_loved_mbid).insert(id);
     }
-    if (rc != SQLITE_DONE) throw std::runtime_error(std::string("SQLite read failed: ") + sqlite3_errmsg(m_db));
 }
 
 bool store::set_loved(const std::vector<lastfm_row>& loved, const std::vector<lastfm_row>& hated) {
     std::lock_guard lock(m_lock);
     const auto before = std::make_tuple(m_loved, m_loved_mbid, m_hated, m_hated_mbid, m_feedback_ids);
-    exec("BEGIN");
-    try {
+    transaction([&] {
         exec("DELETE FROM lb_loved");
         statement ins(m_db, "INSERT OR IGNORE INTO lb_loved (mkey, mbid, score) VALUES (?, ?, ?)");
         for (const auto* rows : {&loved, &hated})
@@ -809,17 +733,11 @@ bool store::set_loved(const std::vector<lastfm_row>& loved, const std::vector<la
                 sqlite3_bind_text(ins.s, 1, key.c_str(), -1, SQLITE_TRANSIENT);
                 sqlite3_bind_text(ins.s, 2, r.mbid.c_str(), -1, SQLITE_TRANSIENT);
                 sqlite3_bind_int(ins.s, 3, rows == &loved ? 1 : -1);
-                if (sqlite3_step(ins.s) != SQLITE_DONE)
-                    throw std::runtime_error(std::string("SQLite write failed: ") + sqlite3_errmsg(m_db));
-                sqlite3_reset(ins.s);
+                ins.run();
             }
         statement pending(m_db, "SELECT mkey,mbid,love FROM lb_pending WHERE conflict=0 ORDER BY op");
-        while (pending.next()) write_mark(column_text(pending.s, 0), column_text(pending.s, 1), sqlite3_column_int(pending.s, 2));
-        exec("COMMIT");
-    } catch (...) {
-        sqlite3_exec(m_db, "ROLLBACK", nullptr, nullptr, nullptr);
-        throw;
-    }
+        while (pending.next()) write_mark(text(pending.s, 0), text(pending.s, 1), sqlite3_column_int(pending.s, 2));
+    });
     load_loved();
     return before != std::make_tuple(m_loved, m_loved_mbid, m_hated, m_hated_mbid, m_feedback_ids);
 }
@@ -840,41 +758,25 @@ void store::write_mark(const std::string& key, const std::string& id, int score)
     ins.run();
 }
 
-void store::mark_loved(const std::string& key, const std::string& id, int score) {
+void store::queue_love(const std::vector<pending_love>& loves) {
     std::lock_guard lock(m_lock);
-    exec("BEGIN");
-    try {
-        write_mark(key, id, score);
-        exec("COMMIT");
-    } catch (...) {
-        sqlite3_exec(m_db, "ROLLBACK", nullptr, nullptr, nullptr);
-        throw;
-    }
-    load_loved();
-}
-
-void store::queue_love(const pending_love& p) {
-    std::lock_guard lock(m_lock);
-    const auto key = match_key(p.artist, p.title);
-    exec("BEGIN");
-    try {
+    transaction([&] {
         statement del(m_db, "DELETE FROM lb_pending WHERE (mbid=?2 AND ?2!='') OR (mbid='' AND mkey=?1)");
-        sqlite3_bind_text(del.s, 1, key.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(del.s, 2, p.mbid.c_str(), -1, SQLITE_TRANSIENT);
-        del.run();
-        write_mark(key, p.mbid, p.score);
         statement q(m_db, "INSERT INTO lb_pending(mkey,mbid,artist,track,love) VALUES(?,?,?,?,?)");
-        sqlite3_bind_text(q.s, 1, key.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(q.s, 2, p.mbid.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(q.s, 3, p.artist.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(q.s, 4, p.title.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int(q.s, 5, p.score);
-        q.run();
-        exec("COMMIT");
-    } catch (...) {
-        sqlite3_exec(m_db, "ROLLBACK", nullptr, nullptr, nullptr);
-        throw;
-    }
+        for (const auto& p : loves) {
+            const auto key = match_key(p.artist, p.title);
+            sqlite3_bind_text(del.s, 1, key.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(del.s, 2, p.mbid.c_str(), -1, SQLITE_TRANSIENT);
+            del.run();
+            write_mark(key, p.mbid, p.score);
+            sqlite3_bind_text(q.s, 1, key.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(q.s, 2, p.mbid.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(q.s, 3, p.artist.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(q.s, 4, p.title.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int(q.s, 5, p.score);
+            q.run();
+        }
+    });
     load_loved();
 }
 
@@ -882,9 +784,8 @@ bool store::finish_love(const pending_love& p, const std::string& resolved) {
     std::lock_guard lock(m_lock);
     if (!m_db || !p.operation || p.conflict) return false;
     const auto key = match_key(p.artist, p.title);
-    exec("BEGIN");
     bool current;
-    try {
+    transaction([&] {
         statement q(m_db, "DELETE FROM lb_pending WHERE op=? AND mkey=? AND mbid=? AND love=? AND conflict=0");
         sqlite3_bind_int64(q.s, 1, p.operation);
         sqlite3_bind_text(q.s, 2, key.c_str(), -1, SQLITE_TRANSIENT);
@@ -893,11 +794,7 @@ bool store::finish_love(const pending_love& p, const std::string& resolved) {
         q.run();
         current = sqlite3_changes(m_db) > 0;
         if (current) write_mark(key, resolved.empty() ? p.mbid : resolved, p.score);
-        exec("COMMIT");
-    } catch (...) {
-        sqlite3_exec(m_db, "ROLLBACK", nullptr, nullptr, nullptr);
-        throw;
-    }
+    });
     if (current) load_loved();
     return current;
 }
@@ -908,7 +805,7 @@ std::vector<pending_love> store::pending_loves() const {
     if (!m_db) return out;
     statement q(m_db, "SELECT artist,track,mbid,love,op,conflict FROM lb_pending ORDER BY op");
     while (q.next())
-        out.push_back({column_text(q.s, 0), column_text(q.s, 1), column_text(q.s, 2), sqlite3_column_int(q.s, 3),
+        out.push_back({text(q.s, 0), text(q.s, 1), text(q.s, 2), sqlite3_column_int(q.s, 3),
                        sqlite3_column_int64(q.s, 4), sqlite3_column_int(q.s, 5) != 0});
     return out;
 }
@@ -983,28 +880,33 @@ store::listen_plan store::preview_listens(const std::vector<lastfm_row>& rows, b
         sqlite3_bind_text(q.s, 1, key.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_int64(q.s, 2, r.at);
         if (!q.next()) ++plan.fresh;
-        else if ((!r.album.empty() && column_text(q.s, 0) != r.album) ||
-                 (!r.mbid.empty() && column_text(q.s, 1) != r.mbid)) ++plan.corrected;
+        else if ((!r.album.empty() && text(q.s, 0) != r.album) ||
+                 (!r.mbid.empty() && text(q.s, 1) != r.mbid)) ++plan.corrected;
         sqlite3_reset(q.s);
     }
     return plan;
 }
 
-size_t store::add_listens(const std::vector<lastfm_row>& rows, std::vector<lastfm_row>* added, size_t* corrected) {
+size_t store::add_listens(const std::vector<lastfm_row>& rows, std::vector<lastfm_row>* added,
+                          std::vector<lastfm_row>* corrected) {
     return apply_listens(rows, {}, added, corrected);
 }
 
 size_t store::apply_listens(const std::vector<lastfm_row>& rows, const listen_plan& plan,
-                            std::vector<lastfm_row>* new_rows, size_t* corrected) {
+                            std::vector<lastfm_row>* new_rows, std::vector<lastfm_row>* corrected) {
     std::lock_guard lock(m_lock);
     if (plan.revision && plan.revision != m_listen_revision)
         throw std::runtime_error("Listens changed. Please review the sync again.");
-    size_t updated = 0;
+    struct correction {
+        std::string key;
+        const lastfm_row* row;
+        lastfm_row before;
+    };
+    std::vector<correction> corrections;
     size_t fresh = 0;
     std::vector<std::pair<std::string, int64_t>> added, added_mbid;
     std::vector<const lastfm_row*> fresh_rows;
-    exec("BEGIN");
-    try {
+    transaction([&] {
         if (plan.remove) {
             const auto& gone = plan.approved;
             if (!plan.revision || gone.size() != plan.gone || gone.size() > m_listens_total / 4)
@@ -1016,9 +918,9 @@ size_t store::apply_listens(const std::vector<lastfm_row>& rows, const listen_pl
                 del.run();
             }
         }
+        statement old(m_db, "SELECT release,mbid FROM listens WHERE mkey=? AND played_at=?");
         statement fix(m_db, "UPDATE listens SET release=COALESCE(NULLIF(?3,''),release),"
-                             "mbid=COALESCE(NULLIF(?4,''),mbid) WHERE mkey=?1 AND played_at=?2 AND "
-                             "((?3<>'' AND release<>?3) OR (?4<>'' AND mbid<>?4))");
+                             "mbid=COALESCE(NULLIF(?4,''),mbid) WHERE mkey=?1 AND played_at=?2");
         statement ins(m_db, "INSERT OR IGNORE INTO listens (mkey,played_at,artist,track,release,mbid) "
                             "VALUES (?,?,?,?,?,?)");
         for (auto& r : rows) {
@@ -1029,31 +931,33 @@ size_t store::apply_listens(const std::vector<lastfm_row>& rows, const listen_pl
             sqlite3_bind_text(ins.s, 4, r.track.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(ins.s, 5, r.album.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(ins.s, 6, r.mbid.c_str(), -1, SQLITE_TRANSIENT);
-            if (sqlite3_step(ins.s) != SQLITE_DONE)
-                throw std::runtime_error(std::string("SQLite write failed: ") + sqlite3_errmsg(m_db));
-            sqlite3_reset(ins.s);
+            ins.run();
             if (sqlite3_changes(m_db) > 0) {
                 ++fresh;
                 fresh_rows.push_back(&r);
                 added.emplace_back(key, r.at);
                 if (!r.mbid.empty()) added_mbid.emplace_back(r.mbid, r.at);
-            } else if (!r.album.empty() || !r.mbid.empty()) {
+            } else {
+                sqlite3_bind_text(old.s, 1, key.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int64(old.s, 2, r.at);
+                old.next();
+                auto before = r;
+                before.album = text(old.s, 0);
+                before.mbid = text(old.s, 1);
+                sqlite3_reset(old.s);
+                if ((r.album.empty() || r.album == before.album) && (r.mbid.empty() || r.mbid == before.mbid)) continue;
                 sqlite3_bind_text(fix.s, 1, key.c_str(), -1, SQLITE_TRANSIENT);
                 sqlite3_bind_int64(fix.s, 2, r.at);
                 sqlite3_bind_text(fix.s, 3, r.album.c_str(), -1, SQLITE_TRANSIENT);
                 sqlite3_bind_text(fix.s, 4, r.mbid.c_str(), -1, SQLITE_TRANSIENT);
                 fix.run();
-                updated += sqlite3_changes(m_db);
+                corrections.push_back({key, &r, std::move(before)});
             }
         }
-        exec("COMMIT");
-    } catch (...) {
-        sqlite3_exec(m_db, "ROLLBACK", nullptr, nullptr, nullptr);
-        throw;
-    }
-    if (plan.remove || fresh || updated) ++m_listen_revision;
-    if (corrected) *corrected += updated;
-    if (updated || plan.remove) {
+    });
+    if (plan.remove || fresh || !corrections.empty()) ++m_listen_revision;
+    if (corrected) for (const auto& c : corrections) corrected->insert(corrected->end(), {*c.row, c.before});
+    if (plan.remove) {
         load_listens();
         if (new_rows) for (auto r : fresh_rows) new_rows->push_back(*r);
         return fresh;
@@ -1073,6 +977,30 @@ size_t store::apply_listens(const std::vector<lastfm_row>& rows, const listen_pl
         if (new_rows) new_rows->push_back(*r);
     }
     m_listens_total += fresh;
+    // In place, not load_listens(): ListenBrainz adds the id minutes after a listen, so this runs after most songs.
+    std::set<std::string> new_ids;
+    for (const auto& [key, row, before] : corrections) {
+        if (!row->album.empty() && row->album != before.album) {
+            if (!before.album.empty()) --m_album_listens[match_key(row->artist, before.album)];
+            ++m_album_listens[match_key(row->artist, row->album)];
+        }
+        if (row->mbid.empty() || row->mbid == before.mbid) continue;
+        if (!before.mbid.empty()) {
+            auto& times = m_listens_mbid[before.mbid];
+            if (auto it = std::lower_bound(times.begin(), times.end(), row->at); it != times.end()) times.erase(it);
+        }
+        auto& times = m_listens_mbid[row->mbid];
+        times.insert(std::upper_bound(times.begin(), times.end(), row->at), row->at);
+        new_ids.insert(key);
+    }
+    statement ids(m_db, "SELECT DISTINCT mbid FROM listens WHERE mkey=? AND mbid<>''");
+    for (const auto& key : new_ids) {
+        auto& known = m_listen_ids[key];
+        known.clear();
+        sqlite3_bind_text(ids.s, 1, key.c_str(), -1, SQLITE_TRANSIENT);
+        while (ids.next()) known.insert(text(ids.s, 0));
+        sqlite3_reset(ids.s);
+    }
     return fresh;
 }
 
@@ -1128,7 +1056,7 @@ std::string store::get_meta(const std::string& name) {
     if (!m_db) throw std::runtime_error("database not open");
     statement q(m_db, "SELECT value FROM meta WHERE name = ?");
     sqlite3_bind_text(q.s, 1, name.c_str(), -1, SQLITE_TRANSIENT);
-    return q.next() ? column_text(q.s, 0) : "";
+    return q.next() ? text(q.s, 0) : "";
 }
 
 void store::set_meta(const std::string& name, const std::string& value) {
@@ -1141,8 +1069,7 @@ void store::write_meta(const std::string& name, const std::string& value) {
     statement q(m_db, "INSERT OR REPLACE INTO meta (name, value) VALUES (?, ?)");
     sqlite3_bind_text(q.s, 1, name.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(q.s, 2, value.c_str(), -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(q.s) != SQLITE_DONE)
-        throw std::runtime_error(std::string("SQLite write failed: ") + sqlite3_errmsg(m_db));
+    q.run();
 }
 
 void store::backup_to(const std::string& utf8_path) {

@@ -134,7 +134,10 @@ public:
         }
         if (has(IDC_LB_USER) && !upc_fb::lb_account.select(text(IDC_LB_USER).c_str())) return;
         if (has(IDC_LASTFM_USER)) {
-            if (!upc_fb::lf_account.select(text(IDC_LASTFM_USER).c_str())) return;
+            // Selecting drops the lookups and Loves still waiting: only for another user or key.
+            const std::string user = text(IDC_LASTFM_USER).c_str();
+            if ((user != upc_fb::lf_account.user || text(IDC_LASTFM_KEY) != lastfm_key.get()) &&
+                !upc_fb::lf_account.select(user)) return;
             if (text(IDC_LASTFM_USER) != lastfm_session_user.get() || text(IDC_LASTFM_KEY) != lastfm_key.get() ||
                 text(IDC_LASTFM_SECRET) != lastfm_secret.get() || text(IDC_LASTFM_USER).is_empty()) {
                 lastfm_session = "";

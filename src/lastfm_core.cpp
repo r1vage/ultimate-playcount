@@ -8,25 +8,12 @@ namespace upc {
 
 namespace {
 
-// SQLite already ships a JSON reader, so the replies are read with it instead of adding a JSON library.
-struct memory_db {
-    sqlite3* db = nullptr;
-    memory_db() {
-        if (sqlite3_open(":memory:", &db) != SQLITE_OK) {
-            sqlite3_close(db);
-            db = nullptr;
-        }
-    }
-    ~memory_db() { sqlite3_close(db); }
-};
-
 const char unreadable[] = "Last.fm sent a reply that can't be read";
 
 // Last.fm's error reply: {"error":6,"message":"..."}. False if `json` isn't one.
 bool read_error(sqlite3* db, const std::string& json, int& code, std::string& message, bool& valid) {
     statement q(db, "SELECT json_valid(?1), json_extract(?1,'$.error'), json_extract(?1,'$.message')");
     valid = false;
-    if (!q.s) return false;
     sqlite3_bind_text(q.s, 1, json.c_str(), -1, SQLITE_TRANSIENT);
     if (sqlite3_step(q.s) != SQLITE_ROW || !sqlite3_column_int(q.s, 0)) return false;
     valid = true;
@@ -47,10 +34,6 @@ track_page parse_tracks(const std::string& json, const std::string& root, const 
     track_page out;
     const std::string list = "$." + root + ".track";
     memory_db mem;
-    if (!mem.db) {
-        out.error = unreadable;
-        return out;
-    }
     bool valid = false;
     if (read_error(mem.db, json, out.error_code, out.error, valid)) return out;
     if (!valid) {
@@ -59,10 +42,6 @@ track_page parse_tracks(const std::string& json, const std::string& root, const 
     }
     statement head(mem.db, "SELECT json_extract(?1,'$." + root + ".\"@attr\".totalPages'),"
                            "json_extract(?1,'$." + root + ".\"@attr\".total'), json_type(?1,'" + list + "')");
-    if (!head.s) {
-        out.error = unreadable;
-        return out;
-    }
     sqlite3_bind_text(head.s, 1, json.c_str(), -1, SQLITE_TRANSIENT);
     if (sqlite3_step(head.s) != SQLITE_ROW) {
         out.error = unreadable;
@@ -92,10 +71,6 @@ track_page parse_tracks(const std::string& json, const std::string& root, const 
                            "json_extract(value,'$.mbid'), json_extract(value,'$.date.uts'), json_extract(value,'$.album.\"#text\"'),"
                            "json_extract(value,'$.\"@attr\".nowplaying')"
                            " FROM json_each(" + source + ")");
-    if (!rows.s) {
-        out.error = unreadable;
-        return out;
-    }
     sqlite3_bind_text(rows.s, 1, json.c_str(), -1, SQLITE_TRANSIENT);
     int rc;
     while ((rc = sqlite3_step(rows.s)) == SQLITE_ROW) {
@@ -123,10 +98,6 @@ track_page parse_tracks(const std::string& json, const std::string& root, const 
 track_info parse_track_info(const std::string& json) {
     track_info out;
     memory_db mem;
-    if (!mem.db) {
-        out.error = unreadable;
-        return out;
-    }
     bool valid = false;
     if (read_error(mem.db, json, out.error_code, out.error, valid)) {
         if (out.error_code == 6) { // Last.fm doesn't know this track (or its artist)
@@ -138,7 +109,7 @@ track_info parse_track_info(const std::string& json) {
     }
     statement q(mem.db, "SELECT json_type(?1,'$.track'), json_extract(?1,'$.track.userplaycount'),"
                         "json_extract(?1,'$.track.userloved')");
-    if (!valid || !q.s) {
+    if (!valid) {
         out.error = unreadable;
         return out;
     }
@@ -178,20 +149,18 @@ call_reply parse_call(const std::string& json, const std::string& path) {
     call_reply out;
     memory_db mem;
     bool valid = false;
-    if (!mem.db || (!read_error(mem.db, json, out.error_code, out.error, valid) && !valid)) {
+    if (!read_error(mem.db, json, out.error_code, out.error, valid) && !valid) {
         out.error = unreadable;
         return out;
     }
     if (!out.error.empty()) return out;
     statement q(mem.db, "SELECT json_extract(?1, ?2), json_extract(?1,'$.session.name'),json_type(?1)");
-    if (q.s) {
-        sqlite3_bind_text(q.s, 1, json.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(q.s, 2, path.empty() ? "$" : path.c_str(), -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(q.s) == SQLITE_ROW && text(q.s, 2) == "object") {
-            if (path.empty()) return out;
-            out.value = text(q.s, 0);
-            out.user = text(q.s, 1);
-        }
+    sqlite3_bind_text(q.s, 1, json.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(q.s, 2, path.empty() ? "$" : path.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(q.s) == SQLITE_ROW && text(q.s, 2) == "object") {
+        if (path.empty()) return out;
+        out.value = text(q.s, 0);
+        out.user = text(q.s, 1);
     }
     if (out.value.empty()) out.error = unreadable;
     return out;

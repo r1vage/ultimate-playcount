@@ -34,9 +34,8 @@ std::string download(const std::string& url, abort_callback& abort, const std::s
         if (!(post &= request)) throw std::runtime_error("HTTP POST is unavailable");
         post->set_post_data(post_body->data(), post_body->size(), content_type);
     }
-    // run_ex: Last.fm explains its errors in the body of a 4xx reply.
-    const bool lastfm = url.rfind("https://ws.audioscrobbler.com/", 0) == 0;
-    file::ptr reply = lastfm ? request->run_ex(url.c_str(), abort) : request->run(url.c_str(), abort);
+    // run_ex, not run: both services explain their errors in the body of a 4xx reply.
+    file::ptr reply = request->run_ex(url.c_str(), abort);
     std::string body;
     char buf[16384];
     for (;;) {
@@ -81,7 +80,7 @@ upc::call_reply signed_call(upc::lastfm_params params, const std::string& secret
 // A track Last.fm is asked about, in the background, one request at a time.
 struct job {
     std::string key, artist, title;
-    std::string album; // set when only this album's scrobbles count (lastfm_compare_album)
+    std::string album; // set when its turn comes, if only this album's scrobbles count (lastfm_compare_album)
     metadb_handle_ptr track;
     clock_type::time_point not_before;
     uint64_t generation = 0, serial = 0;
@@ -90,7 +89,7 @@ struct job {
     const char* why = ""; // for the log: what asked for it
 };
 
-std::atomic<bool> subscription_blocked{false};
+std::atomic<bool> key_refused{false};
 uint64_t serial = 0;
 std::unordered_map<std::string, uint64_t> forgotten;
 
@@ -121,7 +120,7 @@ public:
     // Main thread. `front`: before the tracks already waiting.
     void add(job j, bool front, const std::string& user, const std::string& api_key) {
         std::lock_guard lock(m_mutex);
-        if (m_stop || subscription_blocked) return;
+        if (m_stop || key_refused) return;
         j.generation = lf_account.generation.load();
         j.serial = ++serial;
         m_user = user;
@@ -198,7 +197,7 @@ private:
                 }
                 {
                     std::lock_guard lock(lf_account.gate);
-                    if (!current(j) || subscription_blocked) continue;
+                    if (!current(j) || key_refused) continue;
                 }
                 process(j, user, key);
                 if (m_checked + m_failed >= m_summary_every) report(false);
@@ -211,18 +210,20 @@ private:
     }
 
     bool denied(const job& j, int code) {
-        if (code != 33) return false;
+        if (code != 10 && code != 26 && code != 33) return false; // invalid key, suspended key, no Pro
         std::lock_guard lock(lf_account.gate);
         if (!current(j)) return true;
         clear(true);
-        if (!subscription_blocked.exchange(true))
-            FB2K_console_formatter() << log_prefix << "Last.fm error 33. Lookups and Love paused. Check the API key owner's "
-                                      "Pro subscription, then request Update from Last.fm to retry.";
+        if (!key_refused.exchange(true))
+            FB2K_console_formatter() << log_prefix << "Last.fm error " << code << ". Lookups and Love paused. Check the API key"
+                                     << (code == 33 ? " owner's Pro subscription" : "")
+                                     << ", then request Update from Last.fm to retry.";
         return true;
     }
 
-    void process(const job& j, const std::string& user, const std::string& api_key) {
+    void process(job& j, const std::string& user, const std::string& api_key) {
         try {
+            j.album = album_of(j.track); // now, not when it was queued: the setting may have changed since
             if (!matches(j)) return;
             if (j.action) {
                 int code = 0;
@@ -435,7 +436,6 @@ bool queue_track(const metadb_handle_ptr& track, bool front, std::chrono::second
     job j;
     j.why = why;
     if (is_ignored(track) || !key_of(track, j.key) || !names_of(track, j.artist, j.title)) return false;
-    j.album = album_of(track);
     j.track = track;
     j.not_before = clock_type::now() + delay;
     the_updater().add(std::move(j), front, user, api_key);
@@ -460,7 +460,7 @@ void lastfm_update(metadb_handle_list_cref tracks) {
                               "Update from Last.fm");
         return;
     }
-    subscription_blocked = false;
+    key_refused = false;
     // Reverse, so the first selected track is looked up first.
     for (size_t i = tracks.get_count(); i-- > 0;) queue_track(tracks[i], true, std::chrono::seconds(0), user, key, "on request");
 }
@@ -488,7 +488,7 @@ void lastfm_love(metadb_handle_list_cref tracks, bool love) {
                       session = cfg::lastfm_session.get().c_str();
     if (key.empty() || secret.empty() || session.empty() || lf_account.user.empty() ||
         lf_account.user != cfg::lastfm_session_user.get().c_str()) return;
-    if (subscription_blocked) {
+    if (key_refused) {
         FB2K_console_formatter() << log_prefix << "Last.fm feedback skipped. Check API access and run Update from Last.fm.";
         return;
     }
@@ -496,7 +496,6 @@ void lastfm_love(metadb_handle_list_cref tracks, bool love) {
         job j;
         if (!names_of(track, j.artist, j.title) || !key_of(track, j.key)) continue;
         j.track = track;
-        j.album = album_of(track);
         j.action = love ? 1 : -1;
         j.secret = secret;
         j.session = session;
@@ -554,7 +553,8 @@ bool lastfm_sign_in(HWND parent, const std::string& user, const std::string& key
         popup_message::g_show("The signed-in Last.fm account differs from the configured username.", title);
         return false;
     }
-    if (!lf_account.select(user)) return false;
+    // Selecting drops the lookups and Loves still waiting: only for another key.
+    if (key != cfg::lastfm_key.get().c_str() && !lf_account.select(user)) return false;
     cfg::lastfm_session_user = user.c_str();
     cfg::lastfm_key = key.c_str();
     cfg::lastfm_secret = secret.c_str();
@@ -564,13 +564,13 @@ bool lastfm_sign_in(HWND parent, const std::string& user, const std::string& key
 
 void lastfm_track_started(const metadb_handle_ptr& track) {
     std::string user, key;
-    if (subscription_blocked || !cfg::lastfm_update.get() || !g_store.is_open() || !credentials(user, key)) return;
+    if (key_refused || !cfg::lastfm_update.get() || !g_store.is_open() || !credentials(user, key)) return;
     queue_track(track, true, std::chrono::seconds(0), user, key, "track started");
 }
 
 void lastfm_track_ended(const metadb_handle_ptr& track) {
     std::string user, key;
-    if (subscription_blocked || !cfg::lastfm_on_end.get() || !g_store.is_open() || !credentials(user, key)) return;
+    if (key_refused || !cfg::lastfm_on_end.get() || !g_store.is_open() || !credentials(user, key)) return;
     queue_track(track, true, std::chrono::seconds(30), user, key, "track ended"); // the scrobble needs a moment to arrive
 }
 
@@ -609,7 +609,7 @@ void lastfm_update_all() {
                                            << "Last.fm updates.\n\nStart?",
                     title, MB_YESNO | MB_ICONQUESTION) != IDYES)
         return;
-    subscription_blocked = false;
+    key_refused = false;
     for (const auto& track : todo) queue_track(track, false, std::chrono::seconds(0), user, key, "update all");
 }
 
@@ -658,7 +658,7 @@ metadb_handle_list make_round() {
 
 void background_tick() {
     std::string user, key;
-    if (subscription_blocked || !cfg::lastfm_background.get() || !g_store.is_open() || !credentials(user, key) || the_updater().pending())
+    if (key_refused || !cfg::lastfm_background.get() || !g_store.is_open() || !credentials(user, key) || the_updater().pending())
         return;
     if (!library_manager_v4::get()->is_initialized()) return;
     const auto now = unix_now();
@@ -688,7 +688,7 @@ void reset_lastfm_jobs() {
     std::lock_guard lock(lf_account.gate);
     forgotten.clear();
     the_updater().clear(true);
-    subscription_blocked = false;
+    key_refused = false;
     g_round.remove_all();
     g_round_next = 0;
     g_next_round_at = 0;

@@ -158,20 +158,23 @@ void log_listens(const std::vector<upc::lastfm_row>& added, metadb_handle_list_c
     }
 }
 
-// Redraws the tracks the new listens can belong to (same artist or recording id), and logs the listens. Main thread.
-void refresh_listened(const std::vector<upc::lastfm_row>& added, bool log = log_on()) {
+// Redraws the tracks the new and corrected listens can belong to (same artist or recording id), and logs the new ones.
+// Main thread.
+void refresh_listened(const std::vector<upc::lastfm_row>& added, const std::vector<upc::lastfm_row>& corrected = {},
+                      bool log = log_on()) {
     const auto tracks = known_tracks();
-    if (added.size() > 500) {
-        if (log) FB2K_console_formatter() << log_prefix << "ListenBrainz: " << added.size() << " new listens";
+    if (added.size() + corrected.size() > 500) {
+        if (log && !added.empty()) FB2K_console_formatter() << log_prefix << "ListenBrainz: " << added.size() << " new listens";
         metadb_io::get()->dispatch_refresh(tracks);
         return;
     }
     std::set<std::string> artists, mbids;
-    for (const auto& r : added) {
-        artists.insert(upc::match_key(r.artist.substr(0, r.artist.find(',')), ""));
-        artists.insert(upc::match_key(r.artist, ""));
-        if (!r.mbid.empty()) mbids.insert(r.mbid);
-    }
+    for (const auto* rows : {&added, &corrected})
+        for (const auto& r : *rows) {
+            artists.insert(upc::match_key(r.artist.substr(0, r.artist.find(',')), ""));
+            artists.insert(upc::match_key(r.artist, ""));
+            if (!r.mbid.empty()) mbids.insert(r.mbid);
+        }
     std::vector<char> hit(tracks.get_count(), 0);
     metadb_v2::get()->queryMultiParallel_(tracks, [&](size_t i, const metadb_v2::rec_t& rec) {
         if (!rec.info.is_valid()) return;
@@ -190,6 +193,9 @@ void refresh_listened(const std::vector<upc::lastfm_row>& added, bool log = log_
     }
 }
 
+// Worker thread: queued actions (pending_love::operation) for tracks ListenBrainz doesn't know. Looked up once per run.
+std::set<int64_t> g_unknown;
+
 // Bind every pending batch to the verified token owner. Uncertain replies leave the action queued.
 void send_loves(uint64_t generation, const std::string& user, const std::string& token, abort_callback& abort) {
     if (token.empty() || user.empty() || generation != lb_account.generation) return;
@@ -198,7 +204,7 @@ void send_loves(uint64_t generation, const std::string& user, const std::string&
     try {
         const auto owner = upc::token_owner(http_get("https://api.listenbrainz.org/1/validate-token", abort, token));
         if (owner.empty() || _stricmp(owner.c_str(), user.c_str())) {
-            FB2K_console_formatter() << log_prefix << "ListenBrainz token does not verify for this user. Feedback kept.";
+            FB2K_console_formatter() << log_prefix << "ListenBrainz did not confirm the token for this user. Feedback kept.";
             return;
         }
     } catch (const exception_aborted&) { throw; }
@@ -220,7 +226,13 @@ void send_loves(uint64_t generation, const std::string& user, const std::string&
             auto id = p.mbid;
             if (id.empty()) {
                 const auto known = g_store.listen_mbid({upc::match_key(p.artist, p.title)});
-                if (known) id = known->empty() ? upc::parse_lookup(http_get(upc::lookup_url(p.artist, p.title), abort, token)) : *known;
+                if (known) id = *known;
+                if (known && id.empty()) {
+                    if (g_unknown.count(p.operation)) continue;
+                    const auto found = upc::parse_lookup(http_get(upc::lookup_url(p.artist, p.title), abort, token));
+                    if (found) id = *found;
+                    if (found && id.empty()) g_unknown.insert(p.operation);
+                }
             }
             if (!upc::is_mbid(id)) {
                 ++unresolved;
@@ -357,11 +369,11 @@ void sync_tick(bool asked) {
         send_loves(generation, user, token, abort);
         std::vector<upc::lastfm_row> rows, loved, hated;
         auto added = std::make_shared<std::vector<upc::lastfm_row>>();
-        size_t corrected = 0;
+        auto corrected = std::make_shared<std::vector<upc::lastfm_row>>();
         auto save = [&] {
             std::lock_guard lock(lb_account.gate);
             if (generation != lb_account.generation) return false;
-            if (!rows.empty()) g_store.add_listens(rows, added.get(), &corrected);
+            if (!rows.empty()) g_store.add_listens(rows, added.get(), corrected.get());
             return true;
         };
         std::string error = fetch_listens(user, since, rows, abort);
@@ -412,11 +424,11 @@ void sync_tick(bool asked) {
         }
         if (!error.empty()) FB2K_console_formatter() << log_prefix << "ListenBrainz: " << error.c_str();
         else if (asked && added->empty()) FB2K_console_formatter() << log_prefix << "ListenBrainz: no new listens";
-        if (added->empty() && !loved_changed && !corrected) return;
+        if (added->empty() && !loved_changed && corrected->empty()) return;
         fb2k::inMainThread([generation, added, loved_changed, corrected, asked] {
             if (generation != lb_account.generation) return;
-            if (!added->empty()) refresh_listened(*added, asked || log_on()); // also logs them
-            if (loved_changed || corrected) metadb_io::get()->dispatch_refresh(known_tracks());
+            if (!added->empty() || !corrected->empty()) refresh_listened(*added, *corrected, asked || log_on());
+            if (loved_changed) metadb_io::get()->dispatch_refresh(known_tracks());
         });
     });
 }
@@ -461,7 +473,7 @@ void listenbrainz_love(metadb_handle_list_cref tracks, int score) {
     const auto user = lb_account.user;
     const auto generation = lb_account.generation.load();
     if (user.empty() || !g_store.is_open()) return;
-    // Queued first, so the mark shows at once and is not lost when offline.
+    std::vector<upc::pending_love> loves;
     for (const auto& track : tracks) {
         upc::pending_love p;
         std::vector<std::string> keys;
@@ -476,12 +488,13 @@ void listenbrainz_love(metadb_handle_list_cref tracks, int score) {
         }
         if (!upc::is_mbid(p.mbid)) p.mbid.clear();
         p.score = score;
-        try {
-            g_store.queue_love(p);
-        } catch (const std::exception& e) {
-            popup_message::g_complain("ListenBrainz feedback could not be queued. Local marks were saved.", e);
-            break;
-        }
+        loves.push_back(std::move(p));
+    }
+    // Queued first, so the mark shows at once and is not lost when offline.
+    try {
+        g_store.queue_love(loves);
+    } catch (const std::exception& e) {
+        popup_message::g_complain("ListenBrainz feedback could not be queued. Local marks were saved.", e);
     }
     metadb_io::get()->dispatch_refresh(tracks);
     const std::string token = cfg::listenbrainz_token.get().c_str();

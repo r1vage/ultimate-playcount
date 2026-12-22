@@ -167,7 +167,9 @@ pc2003_data read_playcount2003(const std::string& metadb_path) {
         r.rec.loved = read_u32(blob + 8) != 0;
         r.rec.playcount = read_u32(blob + 12);
         const uint32_t rating = read_u32(blob + 16);
-        if (read_u32(blob + 8) > 1 || (r.rec.last_played && r.rec.first_played > r.rec.last_played)) return;
+        if (read_u32(blob + 8) > 1) return;
+        // The clock was wrong once: the plays still count.
+        if (r.rec.last_played && r.rec.first_played > r.rec.last_played) std::swap(r.rec.first_played, r.rec.last_played);
         --out.invalid;
         if (rating > 5) ++out.unsupported_ratings;
         r.rec.rating = rating <= 5 ? rating : 0;
@@ -380,8 +382,9 @@ csv_file parse_records_csv(const std::string& text) {
         row.rec.first_played = date(c_first_played);
         row.rec.last_played = date(c_last_played);
         const auto& history = get(c_plays);
-        // A spreadsheet keeps at most 32,767 characters of a cell: the rest of a longer history is gone.
-        if (history.size() >= 32767) fail("plays cut off at a spreadsheet's 32,767-character cell limit");
+        // A spreadsheet keeps at most 32,767 characters of a cell: the rest of a longer history is gone. A whole
+        // history is never exactly that long (20 characters a play and a separator); a longer one wasn't cut.
+        if (history.size() == 32767) fail("plays cut off at a spreadsheet's 32,767-character cell limit");
         for (size_t p = 0; p < history.size() && error.empty();) {
             const auto end = std::min(history.find('|', p), history.size());
             const auto item = history.substr(p, end - p);

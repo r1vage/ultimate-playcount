@@ -153,9 +153,10 @@ void prune_backups() {
     std::error_code ec;
     std::vector<std::string> names;
     for (const auto& entry : std::filesystem::directory_iterator(backup_folder(), ec))
-        if (entry.is_regular_file(ec)) names.push_back(entry.path().filename().string());
+        if (entry.is_regular_file(ec)) // not path::string(): it throws for a name outside the ANSI code page
+            names.push_back(pfc::stringcvt::string_utf8_from_wide(entry.path().filename().c_str()).get_ptr());
     for (const auto& name : upc::backups_to_prune(names, static_cast<size_t>(cfg::backup_keep.get())))
-        std::filesystem::remove(backup_folder() / name, ec);
+        std::filesystem::remove(backup_folder() / fs_path(name.c_str()), ec);
 }
 
 // Copies the database into the backup folder as ultimate_playcount-<kind>-<date>.db. Throws on failure.
@@ -312,8 +313,8 @@ private:
         const auto profile = fs_path(filesystem::g_get_native_path(core_api::get_profile_path()));
         std::filesystem::create_directories(backup_folder(), ec);
         for (const auto& entry : std::filesystem::directory_iterator(profile, ec)) {
-            const auto name = entry.path().filename().string();
-            if (name.rfind("ultimate_playcount-before-", 0) == 0 && entry.path().extension() == ".db")
+            const auto name = entry.path().filename().wstring();
+            if (name.rfind(L"ultimate_playcount-before-", 0) == 0 && entry.path().extension() == ".db")
                 std::filesystem::rename(entry.path(), backup_folder() / name, ec);
         }
     }
@@ -561,7 +562,7 @@ bool check_key_pattern() {
             throw std::runtime_error("The proposed record key is empty for a track. The previous key remains active.");
         moves.emplace_back(std::move(old_key), next.c_str());
     }
-    const auto changes = upc::rekey(g_store.all(), moves);
+    auto changes = upc::rekey(g_store.all(), moves);
     if (moves.empty() && g_store.size())
         throw std::runtime_error("No tracks available for the key change. The previous pattern remains active.");
     if (changes.puts.empty() && changes.removes.empty()) {
@@ -590,6 +591,7 @@ bool check_key_pattern() {
                     MB_YESNO | MB_ICONQUESTION) != IDYES)
         return false;
     const auto backup = make_backup("rekey");
+    changes = upc::rekey(g_store.all(), moves); // Last.fm lookups may have added records while the question was open
     g_store.put_many(changes.puts, changes.removes, moves, {}, {}, revision, current);
     use_script(proposed);
     FB2K_console_formatter() << log_prefix << "Moved data to the new key pattern. Backup: " << backup;

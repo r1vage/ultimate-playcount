@@ -1,6 +1,7 @@
 #pragma once
 // ListenBrainz: building requests and reading replies. No foobar2000 dependency.
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -52,7 +53,8 @@ std::string feedback_url(const std::string& user, int score, int count, size_t o
 std::string lookup_url(const std::string& artist, const std::string& title);
 std::string token_owner(const std::string& json);
 bool feedback_accepted(const std::string& json);
-std::string parse_lookup(const std::string& json); // the recording id, empty = not found
+// The recording id, empty = ListenBrainz doesn't know the track. None: an error reply, ask again later.
+std::optional<std::string> parse_lookup(const std::string& json);
 // Body of POST /1/feedback/recording-feedback. `mbid` must be a plain recording id (see is_mbid).
 // `score`: 1 = love, -1 = hate, 0 = neither.
 std::string feedback_body(const std::string& mbid, int score);

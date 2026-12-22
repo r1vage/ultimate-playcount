@@ -73,13 +73,14 @@ public:
     // removed, copied if it stays). History of removed records that aren't moved is deleted.
     // `new_plays` (key, unix time): plays to add to the history, in the same transaction as the record.
     // A key in both `recs` and `removes` is kept.
+    // `snapshots`: Last.fm numbers for records that have none; a record that has some keeps its own.
     // `clear_plays`: keys whose play history is deleted before `new_plays` are added (a history replaced).
     void put_many(const std::vector<std::pair<std::string, record>>& recs, const std::vector<std::string>& removes = {},
                   const std::vector<std::pair<std::string, std::string>>& moves = {},
                   const std::vector<std::pair<std::string, int64_t>>& new_plays = {},
                   const std::vector<std::pair<std::string, int64_t>>& new_skips = {},
                   std::optional<uint64_t> expected = {}, const std::string& pattern = {},
-                  const std::vector<std::pair<std::string, lastfm_track>>& snapshots = {}, bool* committed = nullptr,
+                  std::vector<std::pair<std::string, lastfm_track>> snapshots = {}, bool* committed = nullptr,
                   const std::vector<std::string>& clear_plays = {});
     // Writes `rec` unless the key already has a record, as one step: safe against another thread writing the same
     // key at the same time. Throws std::runtime_error on failure.
@@ -94,9 +95,7 @@ public:
 
     // Last.fm's own numbers for a track, kept apart from the plays counted here. The record of `key` must exist.
     // Replaces what was stored for the track. Throws std::runtime_error on failure.
-    void put_lastfm_track(const std::string& key, const lastfm_track& t) { put_lastfm_tracks({{key, t}}); }
-    // Several at once, in one transaction.
-    void put_lastfm_tracks(const std::vector<std::pair<std::string, lastfm_track>>& tracks);
+    void put_lastfm_track(const std::string& key, const lastfm_track& t);
     std::optional<lastfm_track> get_lastfm_track(const std::string& key) const;
     // Same without the dates, cheap enough for display fields evaluated per row.
     std::optional<lastfm_track> get_lastfm_summary(const std::string& key) const;
@@ -106,8 +105,9 @@ public:
     // ListenBrainz offers no per-track number, so its listens are kept as they come (`album` = release name) and
     // tied to a track by MusicBrainz recording id or by exact artist and title (match_key). Apart from the local
     // plays and from Last.fm. Returns how many of `rows` were new (same name key and time = already there).
+    // `corrected`: the listens whose release or recording id changed, each as it is now and as it was.
     size_t add_listens(const std::vector<lastfm_row>& rows, std::vector<lastfm_row>* added = nullptr,
-                       size_t* corrected = nullptr);
+                       std::vector<lastfm_row>* corrected = nullptr);
     struct listen_plan {
         uint64_t revision = 0;
         size_t fresh = 0, corrected = 0, gone = 0;
@@ -116,7 +116,7 @@ public:
     };
     listen_plan preview_listens(const std::vector<lastfm_row>& rows, bool complete) const;
     size_t apply_listens(const std::vector<lastfm_row>& rows, const listen_plan& plan,
-                         std::vector<lastfm_row>* added = nullptr, size_t* corrected = nullptr);
+                         std::vector<lastfm_row>* added = nullptr, std::vector<lastfm_row>* corrected = nullptr);
     // Unix times of the listens that belong to a track: those under any of its match keys and those carrying its
     // recording id or one given to a listen under those keys. Oldest first, a listen found twice is counted once.
     std::vector<int64_t> listen_times(const std::vector<std::string>& mkeys, const std::string& mbid = {}) const;
@@ -124,14 +124,13 @@ public:
     size_t artist_listens(const std::string& artist) const;
     size_t album_listens(const std::string& artist, const std::string& release) const;
     // The tracks loved and hated on ListenBrainz (`mbid` and/or artist and title). set_loved replaces them all and
-    // says whether anything changed; mark_loved changes one (score 1, -1, or 0 to drop it).
+    // says whether anything changed.
     bool set_loved(const std::vector<lastfm_row>& loved, const std::vector<lastfm_row>& hated);
-    void mark_loved(const std::string& mkey, const std::string& mbid, int score);
     // 1 = loved, -1 = hated, 0 = neither.
     int lb_score(const std::vector<std::string>& mkeys, const std::string& mbid = {}) const;
     // A name can stand in for an ID only when it maps to a single recording.
     std::optional<std::string> listen_mbid(const std::vector<std::string>& mkeys) const;
-    void queue_love(const pending_love& love);
+    void queue_love(const std::vector<pending_love>& loves); // all of them, or none if it throws
     bool finish_love(const pending_love& love, const std::string& resolved = {});
     std::vector<pending_love> pending_loves() const;
     int64_t listens_latest() const; // 0 = nothing stored
@@ -155,6 +154,8 @@ private:
     void migrate_names();
     uint64_t m_revision = 0, m_listen_revision = 0;
     void exec(const char* sql);
+    template <typename F> void transaction(F work); // all that `work` writes, or nothing if it throws
+    void reset();                                   // closes the database and empties the in-memory copy
     void write_row(sqlite3_stmt* insert, const std::string& key, const record& rec);
     void reload_history(const std::unordered_set<std::string>& keys); // plays, skips, Last.fm numbers of these keys
     void load_plays();
