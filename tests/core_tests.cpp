@@ -1346,6 +1346,51 @@ void feedback_and_sync() {
     check(stale && s.listens_total() == 5 && s.listens_latest() == 14, "Stale preview cannot delete a new listen");
 }
 
+// One song, no id in the file, several recordings on ListenBrainz: the marks they agree on count.
+void several_recordings() {
+    store s;
+    s.open(":memory:");
+    const auto key = match_key("A","T"), other = match_key("A","T (live)");
+    using targets = std::vector<std::pair<std::string, int>>;
+    auto press = [&](int score) {
+        std::vector<pending_love> loves;
+        for (const auto& [id, target] : s.feedback_targets({key}, score)) loves.push_back({"A","T",id,target});
+        s.queue_love(loves);
+    };
+    s.add_listens({{"A","T","","x",1}, {"A","T","","y",2}, {"A","T","","y",3}});
+    s.set_loved({{"A","T","","v"}, {"A","T","","w"}}, {});
+    CHECK(!s.listen_mbid({key}) && s.lb_score({key}) == 1);
+    check(!s.lb_score({key},"x"), "A track with its own id does not borrow another recording's mark");
+    CHECK((s.feedback_targets({key}, 1) == targets{{"y",1}}));
+    CHECK((s.feedback_targets({key}, 0) == targets{{"v",0},{"w",0}}));
+    press(0);
+    check(!s.lb_score({key}) && s.pending_loves().size() == 2, "Unlove clears every recording of the song");
+    press(1);
+    CHECK(s.lb_score({key}) == 1 && s.lb_score({},"y") == 1 && !s.lb_score({},"x"));
+
+    s.set_loved({{"A","T","","y"}}, {{"A","T","","w"}});
+    for (const auto& p : s.pending_loves()) s.finish_love(p);
+    s.set_loved({{"A","T","","y"}}, {{"A","T","","w"}});
+    check(!s.lb_score({key}), "Recordings that disagree show no mark");
+    press(-1);
+    check(s.lb_score({key}) == -1 && s.lb_score({},"y") == -1, "Hate replaces the love");
+    press(1);
+    check(s.lb_score({key}) == 1 && !s.lb_score({},"w"), "Love clears the hate on the other recording");
+
+    // Loved on ListenBrainz under another name; only the listens' ids tie the two.
+    s.add_listens({{"A","T (live)","","l1",4}, {"A","T (live)","","l2",5}});
+    CHECK(!s.lb_score({other}));
+    s.set_loved({{"A","T","","l2"}}, {});
+    CHECK(s.lb_score({other}) == 1 && (s.feedback_targets({other}, 0) == targets{{"l2",0}}));
+
+    // Import loved tracks: the downloaded list by name or by a listen's id, unless a recording is hated.
+    CHECK(s.loved_in({key}, {key}, {"y"}) && s.loved_in({other}, {}, {"l2"}) && !s.loved_in({other}, {key}, {"y"}));
+    for (const auto& p : s.pending_loves()) s.finish_love(p);
+    s.set_loved({}, {{"A","T","","y"}});
+    check(!s.loved_in({key}, {key}, {"x"}), "A hated recording keeps the song out of the import");
+    check(s.loved_in({key}, {key}, {"y"}), "The downloaded list is newer than a hate stored here");
+}
+
 // A correction changes the loaded copy in place: it must end up as a fresh load of the file would.
 void corrected_listens(const std::string& path) {
     store s;
@@ -1490,6 +1535,7 @@ void run() {
     if (!std::filesystem::create_directory(dir)) throw std::runtime_error("Need a fresh test directory");
     storage(dir);
     feedback_and_sync();
+    several_recordings();
     corrected_listens(dir + "/corrected");
     parsers_and_clock();
     extra(dir);

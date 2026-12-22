@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -126,10 +127,17 @@ public:
     // The tracks loved and hated on ListenBrainz (`mbid` and/or artist and title). set_loved replaces them all and
     // says whether anything changed.
     bool set_loved(const std::vector<lastfm_row>& loved, const std::vector<lastfm_row>& hated);
-    // 1 = loved, -1 = hated, 0 = neither.
+    // 1 = loved, -1 = hated, 0 = neither. Without an id, the mark all recordings under these names agree on.
     int lb_score(const std::vector<std::string>& mkeys, const std::string& mbid = {}) const;
     // A name can stand in for an ID only when it maps to a single recording.
     std::optional<std::string> listen_mbid(const std::vector<std::string>& mkeys) const;
+    // What to send as (id, score) for a track without an id whose name covers several recordings: the mark goes to
+    // the one listened to most and marks that disagree with it are cleared. Unlove (0) clears them all.
+    std::vector<std::pair<std::string, int>> feedback_targets(const std::vector<std::string>& mkeys, int score) const;
+    // Whether a track without an id is in a downloaded loved list (its names and ids), by name or by the id of a
+    // listen, with none of its recordings hated here.
+    bool loved_in(const std::vector<std::string>& mkeys, const std::set<std::string>& names,
+                  const std::set<std::string>& ids) const;
     void queue_love(const std::vector<pending_love>& loves); // all of them, or none if it throws
     bool finish_love(const pending_love& love, const std::string& resolved = {});
     std::vector<pending_love> pending_loves() const;
@@ -177,7 +185,7 @@ private:
     std::unordered_map<std::string, size_t> m_artist_listens, m_album_listens; // by folded artist [+ release]
     std::unordered_set<std::string> m_loved, m_loved_mbid;                      // ListenBrainz: match keys, ids
     std::unordered_set<std::string> m_hated, m_hated_mbid;
-    std::unordered_map<std::string, std::string> m_feedback_ids;
+    std::unordered_map<std::string, std::unordered_set<std::string>> m_feedback_ids; // match key -> marked ids
     size_t m_listens_total = 0;
     int64_t m_listens_latest = 0;
 };

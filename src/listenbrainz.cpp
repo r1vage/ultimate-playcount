@@ -481,7 +481,12 @@ void listenbrainz_love(metadb_handle_list_cref tracks, int score) {
         if (!upc::is_mbid(p.mbid)) {
             const auto mapped = g_store.listen_mbid(keys);
             if (!mapped) {
-                FB2K_console_formatter() << log_prefix << "ListenBrainz feedback skipped: ambiguous recording. Set MUSICBRAINZ_TRACKID.";
+                for (const auto& [id, target] : g_store.feedback_targets(keys, score)) {
+                    if (!upc::is_mbid(id)) continue;
+                    p.mbid = id;
+                    p.score = target;
+                    loves.push_back(p);
+                }
                 continue;
             }
             p.mbid = *mapped;

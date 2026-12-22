@@ -236,8 +236,10 @@ More:
 
 Preferences › Tools › Ultimate Playcount › **ListenBrainz**: your user name. Reading listens and loved tracks needs
 nothing else. To send **Love** and **Unlove** too, add your user token from listenbrainz.org/settings (kept in
-foobar2000's settings). The token owner is verified before sending any batch. Give same-name recordings
-distinct MUSICBRAINZ_TRACKID tags. Ambiguous names, failed lookups, and unconfirmed writes are left
+foobar2000's settings). The token owner is verified before sending any batch. When a track has no
+MUSICBRAINZ_TRACKID tag and ListenBrainz knows several recordings of the song, it counts as loved or hated if they
+agree; Love and Hate go to the recording you listened to most and Unlove clears all of them. Give same-name recordings
+distinct MUSICBRAINZ_TRACKID tags to keep them apart. Failed lookups and unconfirmed writes are left
 unresolved. A track ListenBrainz does not know is looked up again after a restart. For conflicting legacy actions,
 select the intended mark again.
 

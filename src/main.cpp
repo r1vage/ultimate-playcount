@@ -1712,13 +1712,12 @@ void import_loved(bool listenbrainz) {
         popup_message::g_show((site + " has no loved tracks for this user.").c_str(), title.c_str());
         return;
     }
-    std::set<std::string> keys, mbids;
-    std::map<std::string, std::set<std::string>> ids;
+    std::set<std::string> keys, mbids, ids; // ids: the names that come with an id
     for (const auto& r : loved) {
         if (!r.artist.empty() && !r.track.empty()) {
             const auto key = upc::match_key(r.artist, r.track);
             keys.insert(key);
-            if (listenbrainz && !r.mbid.empty()) ids[key].insert(r.mbid);
+            if (listenbrainz && !r.mbid.empty()) ids.insert(key);
         }
         if (listenbrainz && !r.mbid.empty()) mbids.insert(r.mbid);
     }
@@ -1731,17 +1730,16 @@ void import_loved(bool listenbrainz) {
             std::string mbid;
             if (listen_keys(track->query_v2_(), mkeys, mbid)) {
                 if (mbid.empty()) {
-                    auto id = g_store.listen_mbid(mkeys);
-                    if (!id) continue;
-                    mbid = *id;
+                    hit = g_store.loved_in(mkeys, keys, mbids);
+                } else {
+                    // A tagged track goes by its id; by name only when the list has no id for that name.
+                    bool named = false, with_id = false;
+                    for (const auto& k : mkeys) {
+                        named = named || keys.count(k);
+                        with_id = with_id || ids.count(k);
+                    }
+                    hit = mbids.count(mbid) || (named && !with_id);
                 }
-                std::set<std::string> candidates;
-                bool named = false;
-                for (const auto& k : mkeys) {
-                    if (auto it = ids.find(k); it != ids.end()) candidates.insert(it->second.begin(), it->second.end());
-                    named = named || keys.count(k);
-                }
-                hit = mbids.count(mbid) || (named && (candidates.empty() || (mbid.empty() && candidates.size() == 1)));
             }
         } else {
             std::string artist, name;

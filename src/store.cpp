@@ -710,10 +710,7 @@ void store::load_loved() {
     statement q(m_db, "SELECT mkey, mbid, score FROM lb_loved");
     while (q.next()) {
         const auto key = text(q.s, 0), id = text(q.s, 1);
-        if (!key.empty() && !id.empty()) {
-            auto [it, first] = m_feedback_ids.emplace(key, id);
-            if (!first && it->second != id) it->second.clear();
-        }
+        if (!key.empty() && !id.empty()) m_feedback_ids[key].insert(id);
         const bool hated = sqlite3_column_int(q.s, 2) < 0;
         if (!key.empty()) (hated ? m_hated : m_loved).insert(key);
         if (!id.empty()) (hated ? m_hated_mbid : m_loved_mbid).insert(id);
@@ -812,17 +809,13 @@ std::vector<pending_love> store::pending_loves() const {
 
 std::optional<std::string> store::unique_id(const std::vector<std::string>& keys) const {
     std::string found;
-    for (const auto& key : keys) {
-        if (auto it = m_feedback_ids.find(key); it != m_feedback_ids.end()) {
-            if (it->second.empty() || (!found.empty() && it->second != found)) return {};
-            found = it->second;
-        }
-        if (auto it = m_listen_ids.find(key); it != m_listen_ids.end())
-            for (const auto& id : it->second) {
-                if (!found.empty() && id != found) return {};
-                found = id;
-            }
-    }
+    for (const auto& key : keys)
+        for (const auto* known : {&m_feedback_ids, &m_listen_ids})
+            if (auto it = known->find(key); it != known->end())
+                for (const auto& id : it->second) {
+                    if (!found.empty() && id != found) return {};
+                    found = id;
+                }
     return found;
 }
 
@@ -833,20 +826,62 @@ int store::lb_score(const std::vector<std::string>& keys, const std::string& mbi
     };
     if (!mbid.empty() && (m_loved_mbid.count(mbid) || m_hated_mbid.count(mbid))) return score(mbid);
     const auto id = unique_id(keys);
-    if (!id || (!mbid.empty() && !id->empty() && *id != mbid)) return 0;
-    if (!id->empty() && score(*id)) return score(*id);
-    int result = 0;
+    if (!mbid.empty() && (!id || (!id->empty() && *id != mbid))) return 0;
+    if (id && !id->empty() && score(*id)) return score(*id);
+    bool loved = false, hated = false;
     for (const auto& key : keys) {
-        const int mark = int(m_loved.count(key)) - int(m_hated.count(key));
-        if (result && mark && mark != result) return 0;
-        if (mark) result = mark;
+        loved = loved || m_loved.count(key);
+        hated = hated || m_hated.count(key);
+        // A song loved under MusicBrainz's name for it: the listens tie this name to its ids.
+        if (auto it = m_listen_ids.find(key); it != m_listen_ids.end())
+            for (const auto& other : it->second) {
+                loved = loved || score(other) > 0;
+                hated = hated || score(other) < 0;
+            }
     }
-    return result;
+    return int(loved) - int(hated);
 }
 
 std::optional<std::string> store::listen_mbid(const std::vector<std::string>& keys) const {
     std::lock_guard lock(m_lock);
     return unique_id(keys);
+}
+
+std::vector<std::pair<std::string, int>> store::feedback_targets(const std::vector<std::string>& keys, int score) const {
+    std::lock_guard lock(m_lock);
+    std::set<std::string> ids;
+    for (const auto& key : keys)
+        for (const auto* known : {&m_feedback_ids, &m_listen_ids})
+            if (auto it = known->find(key); it != known->end()) ids.insert(it->second.begin(), it->second.end());
+    auto heard = [&](const std::string& id) {
+        auto it = m_listens_mbid.find(id);
+        return it == m_listens_mbid.end() ? size_t(0) : it->second.size();
+    };
+    const auto most = std::max_element(ids.begin(), ids.end(), [&](auto& a, auto& b) { return heard(a) < heard(b); });
+    std::vector<std::pair<std::string, int>> out;
+    for (auto it = ids.begin(); it != ids.end(); ++it) {
+        const int mark = int(m_loved_mbid.count(*it)) - int(m_hated_mbid.count(*it));
+        if (score && it == most) out.emplace_back(*it, score);
+        else if (mark && mark != score) out.emplace_back(*it, 0);
+    }
+    return out;
+}
+
+bool store::loved_in(const std::vector<std::string>& keys, const std::set<std::string>& names,
+                     const std::set<std::string>& ids) const {
+    std::lock_guard lock(m_lock);
+    bool loved = false;
+    for (const auto& key : keys) {
+        loved = loved || names.count(key);
+        for (const auto* known : {&m_feedback_ids, &m_listen_ids})
+            if (auto it = known->find(key); it != known->end())
+                for (const auto& id : it->second) {
+                    // The list is newer than the marks here: an id in it is not hated any more.
+                    if (ids.count(id)) loved = true;
+                    else if (m_hated_mbid.count(id)) return false;
+                }
+    }
+    return loved;
 }
 
 namespace {

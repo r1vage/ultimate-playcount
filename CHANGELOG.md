@@ -3,6 +3,23 @@
 What changed in each version of Ultimate Playcount, in plain words. The list starts at version 0.14.0; everything
 the component can do is in the [README](README.md).
 
+## [0.34.1] - 2026-12-22
+
+### Fixed
+
+- **Import loved tracks from ListenBrainz** skipped tracks without a MusicBrainz ID when ListenBrainz knows several
+  recordings of the song. They are now marked as loved, unless you hated one of those recordings.
+
+## [0.34.0] - 2026-12-22
+
+### Fixed
+
+- **Loved songs shown as not loved.** Since 0.30.0, `%upc_listenbrainz_loved%` stayed empty for a track without a
+  MusicBrainz ID when ListenBrainz knows several recordings of the song, so hearts in skins didn't light up. The mark
+  now shows when those recordings agree.
+- **Love, Hate and Unlove** on such a track were not sent to ListenBrainz. Love and Hate now go to the recording you
+  listened to most, and Unlove clears all of them.
+
 ## [0.33.0] - 2026-12-22
 
 ### Changed
