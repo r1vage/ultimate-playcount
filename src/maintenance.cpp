@@ -1,6 +1,7 @@
 #include "maintenance.h"
 
 #include <algorithm>
+#include <stdexcept>
 #include <unordered_map>
 
 namespace upc {
@@ -22,6 +23,18 @@ record combine(record a, const record& b) {
         a.subsong = b.subsong;
     }
     return a;
+}
+
+bool remove_last_play(record& r, std::vector<int64_t>& times) {
+    // After an import, last played can be the other component's time for the same play: minutes apart, not equal.
+    constexpr int64_t same_play = 600;
+    if (!r.playcount && times.empty()) return false;
+    if (r.playcount) --r.playcount;
+    if (!times.empty() && times.back() + same_play >= r.last_played) times.pop_back();
+    if (!times.empty()) r.last_played = times.back();
+    else if (r.playcount) r.last_played = r.first_played;
+    else r.first_played = r.last_played = 0;
+    return true;
 }
 
 change_set rekey(const std::vector<std::pair<std::string, record>>& records,
@@ -102,6 +115,32 @@ std::vector<std::string> backups_to_prune(const std::vector<std::string>& names,
         out.insert(out.end(), list.begin(), list.end() - keep);
     }
     return out;
+}
+
+void swap_database(const std::filesystem::path& db, const std::filesystem::path& staged,
+                   const std::filesystem::path& aside) {
+    namespace fs = std::filesystem;
+    auto move = [](const fs::path& from, const fs::path& to) {
+        std::error_code ec;
+        fs::rename(from, to, ec);
+        if (ec) throw std::runtime_error("cannot move the database files (error " + std::to_string(ec.value()) + ")");
+    };
+    std::vector<std::pair<fs::path, fs::path>> moved;
+    try {
+        for (const char* suffix : {"", "-journal", "-wal", "-shm"}) {
+            auto from = db, to = aside;
+            from += suffix;
+            to += suffix;
+            if (std::error_code ec; !fs::exists(from, ec)) continue;
+            move(from, to);
+            moved.emplace_back(from, to);
+        }
+        move(staged, db);
+    } catch (...) {
+        std::error_code ec;
+        for (const auto& [from, to] : moved) fs::rename(to, from, ec);
+        throw;
+    }
 }
 
 } // namespace upc

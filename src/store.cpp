@@ -154,6 +154,7 @@ void store::open(const std::string& utf8_path) {
             r.album = text(q.s, 9);
             r.path = text(q.s, 10);
             r.subsong = static_cast<uint32_t>(sqlite3_column_int64(q.s, 11));
+            count_plays(r, true);
             m_records.emplace(text(q.s, 0), std::move(r));
         }
         load_plays();
@@ -177,6 +178,8 @@ void store::reset() {
     sqlite3_close(m_db);
     m_db = nullptr;
     m_records.clear();
+    m_artist_plays.clear();
+    m_album_plays.clear();
     m_plays.clear();
     m_skips.clear();
     m_lastfm.clear();
@@ -346,8 +349,17 @@ void store::put_many(const std::vector<std::pair<std::string, record>>& recs, co
     if (committed) *committed = true;
     ++m_revision;
     cache_snapshots(snapshots);
-    for (auto& key : gone) m_records.erase(key);
-    for (auto& [key, rec] : recs) m_records[key] = rec;
+    for (auto& key : gone)
+        if (auto it = m_records.find(key); it != m_records.end()) {
+            count_plays(it->second, false);
+            m_records.erase(it);
+        }
+    for (auto& [key, rec] : recs) {
+        auto& stored = m_records[key];
+        count_plays(stored, false);
+        stored = rec;
+        count_plays(stored, true);
+    }
     if (!moves.empty()) {
         // A re-key, a merge or a tag edit: re-read the history of the keys involved, not the whole database.
         std::unordered_set<std::string> touched(gone);
@@ -384,6 +396,7 @@ void store::add_if_missing(const std::string& key, const record& rec) {
     write_row(ins.s, key, rec);
     // m_revision stays: a new record without numbers can't make a preview or a tag edit under way stale.
     m_records.emplace(key, rec);
+    count_plays(rec, true);
 }
 
 void store::reload_history(const std::unordered_set<std::string>& keys) {
@@ -687,6 +700,26 @@ void store::load_listens() {
 void store::count_listen(const std::string& artist, const std::string& release) {
     ++m_artist_listens[match_key(artist, "")];
     if (!release.empty()) ++m_album_listens[match_key(artist, release)];
+}
+
+void store::count_plays(const record& r, bool add) {
+    // "?" is how foobar2000 shows a missing tag: untagged tracks aren't one artist.
+    if (!r.playcount || r.artist.empty() || r.artist == "?") return;
+    auto count = [&](size_t& total) { add ? total += r.playcount : total -= r.playcount; };
+    count(m_artist_plays[match_key(r.artist, "")]);
+    if (!r.album.empty() && r.album != "?") count(m_album_plays[match_key(r.artist, r.album)]);
+}
+
+size_t store::artist_plays(const std::string& artist) const {
+    std::lock_guard lock(m_lock);
+    auto it = m_artist_plays.find(match_key(artist, ""));
+    return it == m_artist_plays.end() ? 0 : it->second;
+}
+
+size_t store::album_plays(const std::string& artist, const std::string& album) const {
+    std::lock_guard lock(m_lock);
+    auto it = m_album_plays.find(match_key(artist, album));
+    return it == m_album_plays.end() ? 0 : it->second;
 }
 
 size_t store::artist_listens(const std::string& artist) const {

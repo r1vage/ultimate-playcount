@@ -143,6 +143,14 @@ metadb_handle_list known_tracks() {
 
 std::filesystem::path fs_path(const char* utf8) { return std::filesystem::path(pfc::stringcvt::string_wide_from_utf8(utf8).get_ptr()); }
 
+pfc::string8 utf8_path(const std::filesystem::path& path) { return pfc::stringcvt::string_utf8_from_wide(path.c_str()).get_ptr(); }
+
+// The database file, or with a suffix a file next to it.
+std::filesystem::path database_path(const char* suffix = "") {
+    return fs_path(filesystem::g_get_native_path(core_api::pathInProfile("ultimate_playcount.db"))) += suffix;
+}
+constexpr char restore_suffix[] = "-restore"; // a checked backup that takes the database's place at the next start
+
 // All backups live in this folder, next to the database.
 std::filesystem::path backup_folder() {
     return fs_path(filesystem::g_get_native_path(core_api::pathInProfile("ultimate_playcount_backups")));
@@ -159,15 +167,19 @@ void prune_backups() {
         std::filesystem::remove(backup_folder() / fs_path(name.c_str()), ec);
 }
 
-// Copies the database into the backup folder as ultimate_playcount-<kind>-<date>.db. Throws on failure.
-pfc::string8 backup_as(const char* kind) {
+// Where a backup made now goes: ultimate_playcount-<kind>-<date>.db in the backup folder.
+std::filesystem::path new_backup_path(const char* kind) {
     std::error_code ec;
     std::filesystem::create_directories(backup_folder(), ec);
     char stamp[32];
     const std::tm tm = upc::local_tm(unix_now());
     std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", &tm);
-    const auto path = backup_folder() / (std::string("ultimate_playcount-") + kind + "-" + stamp + ".db");
-    const pfc::string8 utf8 = pfc::stringcvt::string_utf8_from_wide(path.c_str()).get_ptr();
+    return backup_folder() / (std::string("ultimate_playcount-") + kind + "-" + stamp + ".db");
+}
+
+// Copies the database into the backup folder. Throws on failure.
+pfc::string8 backup_as(const char* kind) {
+    const pfc::string8 utf8 = utf8_path(new_backup_path(kind));
     g_store.backup_to(utf8.c_str());
     prune_backups();
     return utf8;
@@ -281,9 +293,9 @@ class init_stage_impl : public init_stage_callback {
 public:
     void on_init_stage(t_uint32 stage) override {
         if (stage != init_stages::after_config_read) return;
-        const auto path = filesystem::g_get_native_path(core_api::pathInProfile("ultimate_playcount.db"));
+        finish_restore();
         try {
-            g_store.open(path.c_str());
+            g_store.open(utf8_path(database_path()).c_str());
             requested_pattern = effective_pattern(cfg::key.get().c_str(), cfg::ignore_case.get());
             const auto stored = g_store.get_meta("key_pattern");
             const auto& pattern = stored.empty() ? requested_pattern : stored;
@@ -307,6 +319,23 @@ public:
     }
 
 private:
+    // Library > Ultimate Playcount > Restore backup left a file to use: swap it in before the database is opened.
+    static void finish_restore() {
+        const auto staged = database_path(restore_suffix);
+        std::error_code ec;
+        if (!std::filesystem::exists(staged, ec)) return;
+        try {
+            const auto aside = new_backup_path("before-restore");
+            upc::swap_database(database_path(), staged, aside);
+            popup_message::g_show(PFC_string_formatter() << "The backup was restored.\n\nThe database used until now: "
+                                                         << utf8_path(aside), "Restore backup");
+        } catch (const std::exception& e) {
+            // Not tried again at a later start: by then it would replace newer plays.
+            std::filesystem::remove(staged, ec);
+            popup_message::g_complain("Ultimate Playcount: the backup was not restored, your data is unchanged", e);
+        }
+    }
+
     // Earlier versions saved backups next to the database: move them into the backup folder.
     static void tidy_old_backups() {
         std::error_code ec;
@@ -704,7 +733,7 @@ FB2K_SERVICE_FACTORY(library_hook);
 
 // ---- Title formatting fields ----
 
-enum class value { playcount, rating, loved, date, ts, ago, ago2, now, now_ts, plays_in_days, played_times,
+enum class value { playcount, rating, loved, date, ts, ago, ago2, now, now_ts, plays_in_days, plays_artist, plays_album, played_times,
                    played_dates, skips_count, skips_last, skips_last_ts, lastfm_count, lastfm_first, lastfm_last, lastfm_times_js, lastfm_times,
                    lastfm_loved, lastfm_first_ts, lastfm_last_ts, lastfm_first_ago, lastfm_last_ago,
                    listens_loved, listens_artist, listens_album,
@@ -723,6 +752,8 @@ struct field_def {
 
 constexpr field_def all_fields[] = {
     {"playcount", value::playcount},
+    {"artist_playcount", value::plays_artist},
+    {"album_playcount", value::plays_album},
     {"rating", value::rating},
     {"loved", value::loved},
     {"added", value::date, date::added},
@@ -931,6 +962,17 @@ public:
         }
         if (f.what == value::plays_in_days)
             return write_int(out, static_cast<int64_t>(g_store.plays_since(key, now - int64_t{f.days} * 86400)));
+        if (f.what == value::plays_artist || f.what == value::plays_album) {
+            // The same names set_label stores, but from the info at hand: a track never played may have no record.
+            static const auto artist_script = compile("%artist%"), album_script = compile("%album%");
+            if (!rec.info.is_valid()) return false;
+            pfc::string8 artist, album;
+            artist_script->run_simple(handle->get_location(), &rec.info->info(), artist);
+            if (f.what == value::plays_artist)
+                return write_int(out, static_cast<int64_t>(g_store.artist_plays(artist.c_str())));
+            album_script->run_simple(handle->get_location(), &rec.info->info(), album);
+            return write_int(out, static_cast<int64_t>(g_store.album_plays(artist.c_str(), album.c_str())));
+        }
         if (f.what == value::played_dates) {
             const auto times = g_store.play_times(key);
             if (times.empty()) return false;
@@ -992,6 +1034,8 @@ constexpr GUID guid_menu_lastfm = {0x981f4461, 0xa213, 0x4f2a, {0xa1, 0x5b, 0x49
 contextmenu_group_popup_factory g_menu_rating(guid_menu_rating, guid_menu_root, "Rating", 0);
 contextmenu_group_factory g_menu_love(guid_menu_love, guid_menu_root, 1);
 contextmenu_group_factory g_menu_lastfm(guid_menu_lastfm, guid_menu_root, 2);
+constexpr GUID guid_menu_correct = {0x58902598, 0x20f3, 0x4125, {0xa1, 0x7a, 0x22, 0xeb, 0x31, 0x94, 0x80, 0x85}};
+contextmenu_group_factory g_menu_correct(guid_menu_correct, guid_menu_root, 3);
 
 GUID nth_guid(GUID base, unsigned n) {
     base.Data1 += n;
@@ -1098,6 +1142,28 @@ public:
     }
 };
 FB2K_SERVICE_FACTORY(menu_lastfm);
+
+constexpr GUID guid_correct_items = {0x37bdea7d, 0xfd49, 0x4476, {0xb4, 0x57, 0x41, 0x80, 0xe1, 0x09, 0x71, 0xe4}};
+
+class menu_correct : public contextmenu_item_simple {
+public:
+    GUID get_parent() override { return guid_menu_correct; }
+    enum { remove_last, set_count, count }; // the numbers make the GUIDs and never change
+    unsigned get_num_items() override { return count; }
+    void get_item_name(unsigned i, pfc::string_base& out) override {
+        out = i == remove_last ? "Remove last play..." : "Set play count...";
+    }
+    GUID get_item_guid(unsigned i) override { return nth_guid(guid_correct_items, i); }
+    bool get_item_description(unsigned i, pfc::string_base& out) override {
+        out = i == remove_last ? "Takes the newest play of each selected track out of its play count and history."
+                               : "Sets the play count of the selected tracks to a number you enter.";
+        return true;
+    }
+    void context_command(unsigned i, metadb_handle_list_cref tracks, const GUID&) override {
+        i == remove_last ? remove_last_play(tracks) : set_play_count(tracks);
+    }
+};
+FB2K_SERVICE_FACTORY(menu_correct);
 
 // ---- Properties dialog: "Ultimate Playcount" section ----
 
@@ -1757,6 +1823,74 @@ void import_loved(bool listenbrainz) {
                         "Only the loved mark is set; nothing else changes and no mark is removed.");
 }
 
+// "1234 records, 5678 plays, last played 2026-12-24 10:00:00"
+std::string summary_of(const upc::store& s) {
+    uint64_t plays = 0;
+    int64_t last = 0;
+    const auto records = s.all();
+    for (const auto& [key, r] : records) {
+        plays += r.playcount;
+        last = (std::max)(last, r.last_played);
+    }
+    return std::to_string(records.size()) + " records, " + std::to_string(plays) + " plays, last played " +
+           (last ? upc::format_date(last) : "never");
+}
+
+// Checks a copy of the chosen file, then leaves it for the next start (init_stage_impl::finish_restore): background
+// lookups and listens use the open database, so it can't be swapped under them.
+void restore_backup() {
+    constexpr char title[] = "Restore backup";
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::create_directories(backup_folder(), ec);
+    pfc::string8 file;
+    if (!fb2k::getOpenFileName(core_api::get_main_window(), "Ultimate Playcount backups|*.db;*.bak", 0, "db", title,
+                               utf8_path(backup_folder()), file, FALSE))
+        return;
+    if (fs::equivalent(fs_path(file), database_path(), ec)) {
+        popup_message::g_show("That is the database in use, not a backup.", title);
+        return;
+    }
+    const auto copy = database_path("-restore-check");
+    auto discard = [&] { // opening a backup of an older version upgrades the copy, which leaves a .bak of it
+        for (const char* suffix : {"", "-journal", "-before-ids.bak", "-before-v4.bak"})
+            fs::remove(fs::path(copy) += suffix, ec);
+    };
+    discard();
+    std::string found;
+    try {
+        if (!fs::copy_file(fs_path(file), copy, ec) || ec)
+            throw std::runtime_error("cannot copy the file (error " + std::to_string(ec.value()) + ")");
+        upc::store check;
+        check.open(utf8_path(copy).c_str());
+        if (!check.size()) throw std::runtime_error("the file has no Ultimate Playcount records");
+        found = summary_of(check);
+    } catch (const std::exception& e) {
+        discard();
+        popup_message::g_complain(PFC_string_formatter() << "Ultimate Playcount: cannot restore " << file, e);
+        return;
+    }
+    pfc::string_formatter msg;
+    msg << "Replace the whole Ultimate Playcount database with this backup?\n\nBackup: " << file << "\n" << found.c_str()
+        << "\n\nNow: " << (g_store.is_open() ? summary_of(g_store).c_str() : "the database can't be opened")
+        << "\n\nEverything recorded since the backup (plays, ratings, marks) is replaced. The database in use now is "
+           "kept in the backup folder.\n\nfoobar2000 restarts to do this. Restore and restart now?";
+    if (uMessageBox(core_api::get_main_window(), msg, title, MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES) {
+        discard();
+        return;
+    }
+    fs::rename(copy, database_path(restore_suffix), ec);
+    const auto error = ec;
+    discard();
+    if (error) {
+        popup_message::g_complain(PFC_string_formatter() << "Ultimate Playcount: the backup was not restored (error "
+                                                         << error.value() << ")");
+        return;
+    }
+    if (!standard_commands::main_restart())
+        popup_message::g_show("Restart foobar2000 to finish restoring the backup.", title);
+}
+
 constexpr GUID guid_mainmenu_group = {0x6c99a9bb, 0xfc13, 0x4e10, {0xb0, 0x26, 0xc5, 0x6e, 0x32, 0x18, 0x75, 0x1b}};
 mainmenu_group_popup_factory g_mainmenu_group(guid_mainmenu_group, mainmenu_groups::library,
                                               mainmenu_commands::sort_priority_dontcare, "Ultimate Playcount");
@@ -1783,7 +1917,8 @@ public:
     }
     GUID get_parent() override { return m_group; }
     void execute(t_uint32 i, service_ptr_t<service_base>) override {
-        if (!g_store.is_open()) {
+        // A damaged database is when restoring is needed most.
+        if (!g_store.is_open() && m_commands[i].run != restore_backup) {
             popup_message::g_show("The Ultimate Playcount database is not available.", "Ultimate Playcount");
             return;
         }
@@ -1840,6 +1975,8 @@ constexpr menu_command listenbrainz_commands[] = {
 constexpr menu_command database_commands[] = {
     {{0x5b8470dd, 0xcb58, 0x4323, {0xa8, 0x08, 0xaf, 0x24, 0x13, 0x5d, 0x42, 0x04}}, "Clean database...",
      "Lists records whose track is gone or whose tags changed, to merge or remove them.", run_cleanup},
+    {{0x6f38e142, 0xfbe2, 0x4152, {0xb2, 0xdb, 0x97, 0x9c, 0xce, 0x0a, 0x3c, 0x47}}, "Restore backup...",
+     "Replaces the database with one of its backups, after asking. foobar2000 restarts.", restore_backup},
 };
 
 constexpr GUID guid_mainmenu_import = {0x704bbbc6, 0x7658, 0x47d4, {0xb9, 0xa0, 0xa9, 0x73, 0x16, 0x99, 0x42, 0xa2}};

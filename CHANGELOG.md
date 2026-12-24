@@ -3,6 +3,17 @@
 What changed in each version of Ultimate Playcount, in plain words. The list starts at version 0.14.0; everything
 the component can do is in the [README](README.md).
 
+## [0.35.0] - 2026-12-24
+
+### Added
+
+- **Remove last play...** and **Set play count...** (right-click › Ultimate Playcount) correct a wrong play count. Both
+  make a backup first.
+- **Restore backup...** (Library › Ultimate Playcount) checks the backup you pick, shows its plays next to the current
+  ones, and restarts foobar2000 with it. The database used until then is kept in the backup folder.
+- New fields `%upc_artist_playcount%` and `%upc_album_playcount%`: all your local plays of the artist, and of this album
+  by them.
+
 ## [0.34.1] - 2026-12-22
 
 ### Fixed

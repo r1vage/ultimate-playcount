@@ -72,6 +72,7 @@ Playcount 2003 work as they are.
 | Field | What it shows |
 |---|---|
 | `%upc_playcount%` | Number of plays (0 if never played) |
+| `%upc_artist_playcount%`, `%upc_album_playcount%` | All your local plays of the artist (`%artist%`), and of this album by them |
 | `%upc_rating%` | 1 to 5, empty if not rated |
 | `%upc_loved%` | 1 if loved, -1 if hated, otherwise empty |
 | `%upc_added%`, `%upc_first_played%`, `%upc_last_played%` | A date like `2026-10-16 13:05:09` (your local time) |
@@ -89,6 +90,10 @@ Playcount 2003 work as they are.
 | `%upc_listenbrainz_playcount%`, `_first_played`, `_last_played`, `_played_times_js`, `_played_times` | The same, from ListenBrainz |
 | `%upc_listenbrainz_loved%` | 1 when you loved the track on ListenBrainz, -1 when you hated it |
 | `%upc_listenbrainz_artist_playcount%`, `%upc_listenbrainz_album_playcount%` | All your listens of the artist, and of this album by them |
+
+The artist and album totals add up the records stored here, by the exact artist name (upper and lower case don't
+matter), so "A feat. B" counts apart from "A". After a play, other tracks of the artist show the new total the next time
+they are redrawn.
 
 ### Fields from other components
 
@@ -113,8 +118,13 @@ Playcount › Records and fields, then restart). Do not switch one on while that
   computer only)**, which send nothing; **Update from Last.fm**, **Update from ListenBrainz** and **Forget Last.fm
   numbers**. A track is loved,
   hated or neither: **Unlove** clears a hate too. Last.fm has no hate, so **Hate** unloves the track there.
+- **Remove last play...** (same menu) takes the newest play of each selected track out of its count and history. If the
+  play before it has no stored date (it came from an import), last played becomes the first played date.
+  **Set play count...** changes only the number; dates and the history stay, except with 0, which clears them. Both make
+  a backup and leave Last.fm and ListenBrainz alone, so with "Show the Last.fm or ListenBrainz play count" on, the
+  field can still show their higher number.
 - **Library › Ultimate Playcount** has four parts: imports from other components, Last.fm, ListenBrainz, and
-  **Clean database...**.
+  **Clean database...** with **Restore backup...**.
 - Scripts that call the old `Playcount 2003/Rating/...` menu paths need the new name, `Ultimate Playcount/Rating/...`.
 
 ## Settings
@@ -318,7 +328,10 @@ Backups go to the `ultimate_playcount_backups` folder next to it:
 - One before every bulk change (an import, a key change, a cleanup, a Last.fm or ListenBrainz sync).
 - Files are named `ultimate_playcount-<kind>-<date>.db`. The newest 10 of each kind are kept (you can change that).
 
-To restore one: close foobar2000 and copy it over `ultimate_playcount.db`. If `-wal` or `-shm` files from a version
+To restore one: **Library › Ultimate Playcount › Restore backup...**. Pick a file, compare its records, plays and last
+played date with the current ones, and confirm. foobar2000 restarts with the backup, and the database used until then is
+kept in the backup folder as `ultimate_playcount-before-restore-<date>.db`. This also works when the current database
+can't be opened. By hand: close foobar2000 and copy the backup over `ultimate_playcount.db`. If `-wal` or `-shm` files from a version
 before 0.12.1 are next to it, delete them. The `.db` file alone is the whole database, so copying it while
 foobar2000 is closed gives a complete copy.
 

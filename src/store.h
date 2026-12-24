@@ -124,6 +124,9 @@ public:
     // All stored listens of an artist, or of one of their releases (case and extra spaces ignored).
     size_t artist_listens(const std::string& artist) const;
     size_t album_listens(const std::string& artist, const std::string& release) const;
+    // Play counts of all records of an artist, or of one of their albums, added up (case and extra spaces ignored).
+    size_t artist_plays(const std::string& artist) const;
+    size_t album_plays(const std::string& artist, const std::string& album) const;
     // The tracks loved and hated on ListenBrainz (`mbid` and/or artist and title). set_loved replaces them all and
     // says whether anything changed.
     bool set_loved(const std::vector<lastfm_row>& loved, const std::vector<lastfm_row>& hated);
@@ -173,9 +176,12 @@ private:
     void load_loved();
     void count_listen(const std::string& artist, const std::string& release); // into the artist and album totals
 
+    void count_plays(const record& rec, bool add); // into or out of the artist and album totals
+
     mutable std::mutex m_lock;
     sqlite3* m_db = nullptr;
     std::unordered_map<std::string, record> m_records;
+    std::unordered_map<std::string, size_t> m_artist_plays, m_album_plays; // by folded artist [+ album]
     std::unordered_map<std::string, std::vector<int64_t>> m_plays; // by record key, each sorted
     std::unordered_map<std::string, std::vector<int64_t>> m_skips; // by record key, each sorted
     std::unordered_map<std::string, lastfm_track> m_lastfm; // by record key

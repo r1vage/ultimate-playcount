@@ -1,3 +1,3 @@
 #pragma once
 
-#define UPC_VERSION_STRING "0.34.1"
+#define UPC_VERSION_STRING "0.35.0"

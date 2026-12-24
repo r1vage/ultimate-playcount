@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <tuple>
 
@@ -948,6 +949,83 @@ static void test_backups_to_prune() {
     CHECK(upc::backups_to_prune(names, 10).empty());
 }
 
+static void test_remove_last_play() {
+    upc::record r;
+    std::vector<int64_t> times;
+    CHECK(!upc::remove_last_play(r, times));
+    // Two dated plays, down to never played.
+    r.playcount = 2;
+    r.first_played = 1000;
+    r.last_played = 5000;
+    times = {1000, 5000};
+    CHECK(upc::remove_last_play(r, times) && r.playcount == 1 && r.last_played == 1000 && times.size() == 1);
+    CHECK(upc::remove_last_play(r, times) && !r.playcount && !r.first_played && !r.last_played && times.empty());
+    // Older plays without dates: only the first played date is known.
+    r.playcount = 10;
+    r.first_played = 100;
+    r.last_played = 5000;
+    times = {5000};
+    CHECK(upc::remove_last_play(r, times) && r.playcount == 9 && r.last_played == 100 && times.empty());
+    // The newest play is an imported one without a date: the history stays.
+    r.playcount = 3;
+    r.last_played = 9000;
+    times = {5000};
+    CHECK(upc::remove_last_play(r, times) && r.playcount == 2 && r.last_played == 5000 && times.size() == 1);
+    // The same play, logged by another component two minutes later.
+    r.last_played = 5120;
+    times = {4000, 5000};
+    CHECK(upc::remove_last_play(r, times) && r.last_played == 4000 && times.size() == 1);
+}
+
+static void test_play_totals() {
+    upc::store s;
+    s.open(":memory:");
+    auto rec = [](const char* artist, const char* album, uint32_t plays) {
+        upc::record r;
+        r.artist = artist;
+        r.album = album;
+        r.playcount = plays;
+        return r;
+    };
+    s.put_many({{"1", rec("Abba", "Gold", 2)}, {"2", rec("ABBA", "gold", 3)}, {"3", rec("Abba", "Live", 4)},
+                {"4", rec("?", "?", 9)}});
+    CHECK(s.artist_plays("abba") == 9 && s.album_plays("Abba", "Gold") == 5 && s.album_plays("Abba", "Live") == 4);
+    CHECK(!s.artist_plays("?") && !s.artist_plays("Other"));
+    s.put_many({{"2", rec("ABBA", "Live", 4)}}, {"1"}); // one changed and moved to another album, one removed
+    CHECK(s.artist_plays("Abba") == 8 && s.album_plays("Abba", "Gold") == 0 && s.album_plays("Abba", "Live") == 8);
+}
+
+static void test_swap_database() {
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() / "upc_swap";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir);
+    const auto db = dir / "a.db", staged = dir / "a.db-restore", aside = dir / "old.db";
+    auto make = [](const fs::path& path, uint32_t plays) {
+        upc::store s;
+        s.open(path.string());
+        upc::record r;
+        r.playcount = plays;
+        s.put_many({{"k", r}});
+    };
+    auto plays = [](const fs::path& path) {
+        upc::store s;
+        s.open(path.string());
+        return s.get("k")->playcount;
+    };
+    make(db, 1);
+    bool refused = false;
+    try { upc::swap_database(db, staged, aside); } catch (const std::runtime_error&) { refused = true; }
+    CHECK(refused && !fs::exists(aside) && plays(db) == 1); // nothing to swap in: everything back in place
+    make(staged, 2);
+    std::ofstream(db.string() + "-journal").close();
+    upc::swap_database(db, staged, aside);
+    CHECK(!fs::exists(staged) && !fs::exists(db.string() + "-journal") && fs::exists(aside.string() + "-journal"));
+    CHECK(plays(db) == 2 && plays(aside) == 1);
+    fs::remove_all(dir, ec);
+}
+
 static void test_store_v2() {
     const auto path = (std::filesystem::temp_directory_path() / "upc_v1.db").string();
     std::error_code ec;
@@ -1568,6 +1646,7 @@ int main() {
     test_scan_for_cleanup();
     test_pick_auto_clean();
     test_backups_to_prune();
+    test_remove_last_play();
     test_parse_datetime();
     test_parse_played_times();
     test_csv();
@@ -1583,6 +1662,8 @@ int main() {
         test_foo_playcount_export();
         test_store();
         test_store_v2();
+        test_play_totals();
+        test_swap_database();
         test_store_ids();
         test_store_plays();
         test_store_skips();

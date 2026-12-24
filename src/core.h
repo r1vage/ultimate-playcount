@@ -75,6 +75,10 @@ bool listen_keys(const metadb_v2::rec_t& rec, std::vector<std::string>& mkeys, s
 // The user's loved tracks, with a progress dialog. False if aborted or failed (the user was told).
 bool download_lastfm_loved(std::vector<upc::lastfm_row>& out);
 
+// corrections.cpp: right-click > Remove last play / Set play count. Both ask first and make a backup.
+void remove_last_play(metadb_handle_list_cref tracks);
+void set_play_count(metadb_handle_list_cref tracks);
+
 // cleanup.cpp: the Clean database dialog, and the optional automatic removal run after the library loads.
 void run_cleanup();
 void run_auto_clean();
